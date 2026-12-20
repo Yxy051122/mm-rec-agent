@@ -1,0 +1,20 @@
+# Step 1: Pure-CPU Data Prep & Multi-Res Image Packing (avoids 24h Low-GPU-Util Reaper)
+# Submit: bolt task submit --config configs/bolt/01_data_prep_cpu.yaml --tar . --max-retries 3
+
+name: "mm-rec-agent-data-prep"
+project_id: apple_spot            # Replace with your team project_id for >16 CPU quota
+priority: 3
+setup_command: bash scripts/setup_bolt.sh
+command: >-
+  python3 data_pipeline/fetch_and_pack_images.py
+  --mode hf_marqo
+  --dataset_name Marqo/marqo-GS-10M
+  --max_train_queries 20000
+  --max_test_queries 2000
+  --output_dir "${BOLT_ARTIFACT_DIR}/data_v1"
+resources:
+  task_type: 16cpu                # Raise to 32cpu/64cpu when using a team project_id
+  disk_gb: 500
+  docker_image: docker.apple.com/bolt/cuda:12.6.1-20260723.1-efa1.48.0-20261103-1
+  cluster: ["aws_7", "aws_8", "gcp_3", "kube_v2_us_central_2a"]
+  timeout: 12h

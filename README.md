@@ -100,3 +100,28 @@ python3 data_pipeline/build_esci_benchmark.py \
 # 3. Launch Stage 3 RL (fast ablation on 30B-A3B first, then 235B-A22B)
 bash configs/rl/verl_dapo_qwen3_vl_30b_a3b.sh
 ```
+
+---
+
+## 6. Apple Bolt Cluster Operations (`apple-bolt` 4.x)
+
+Always strip local HTTP/SOCKS proxies for `*.apple.com` endpoints (`NO_PROXY=".apple.com,apple.com"`):
+
+```bash
+# 0. Inspect live free H100 / H200 / B200 / GB200 pools & your project quotas
+python3 ~/.codex/skills/apple-bolt/scripts/bolt_helper.py pools
+python3 ~/.codex/skills/apple-bolt/scripts/bolt_helper.py quotas
+
+# 1. Pure-CPU data prep & multi-res image packing (avoids 24h Low-GPU-Util Reaper)
+bolt task submit --config configs/bolt/01_data_prep_cpu.yaml --tar . --max-retries 3
+
+# 2. v0.1 Baselines on 8x H200/H100/B200 (chains Step 1 artifacts over datacenter fabric)
+DATA_TASK_ID=<step1_id> bolt task submit --config configs/bolt/02_baselines_8gpu.yaml --tar . --max-retries 3
+
+# 3. Stage 1 Domain CPT (235B-A22B on gcp_8 GB200 NVLink rack: 4gpu x 16 nodes = 64 GPUs)
+bolt batch submit --config configs/bolt/03_cpt_235b_batch_gb200.yaml --tar .
+
+# 4. Stage 3 Agentic RL (verl + SGLang DAPO on KubeRay — auto-tears down on exit)
+bolt rayjob submit --config configs/bolt/04_rl_verl_rayjob_30b.yaml --tar .
+bolt rayjob submit --config configs/bolt/05_rl_verl_rayjob_235b.yaml --tar .
+```

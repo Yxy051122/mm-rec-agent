@@ -1,8 +1,9 @@
-"""Zero-GPU end-to-end smoke test for Commit #01 (data, sandbox, reward, evaluator)."""
+"""Zero-GPU end-to-end smoke test covering Commit #01 + #02 (data, packer, baselines, sandbox, reward, eval)."""
 
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -11,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from data_pipeline.build_esci_benchmark import generate_dry_run_dataset  # noqa: E402
+from data_pipeline.fetch_and_pack_images import run_dry_run_mode  # noqa: E402
 from env.listwise_reward import compute_score, compute_score_detailed  # noqa: E402
 from env.search_sandbox import CandidateItem, InMemorySearchSandbox  # noqa: E402
 from eval.eval_rerank import evaluate_predictions  # noqa: E402
@@ -20,12 +21,17 @@ from eval.eval_rerank import evaluate_predictions  # noqa: E402
 def main() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
-        generate_dry_run_dataset(tmp_dir, n_train=20, n_test=10, seed=7)
+        data_dir = tmp_dir / "packed"
+        res_dir = tmp_dir / "results"
 
-        test_rows = [json.loads(line) for line in (tmp_dir / "rl_test.jsonl").open("r", encoding="utf-8")]
+        # 1. Test multi-res JPEG packing + JSONL/Parquet export
+        run_dry_run_mode(data_dir, n_train=20, n_test=10)
+        test_path = data_dir / "rl_test.jsonl"
+        test_rows = [json.loads(line) for line in test_path.open("r", encoding="utf-8")]
         assert len(test_rows) == 10, f"Expected 10 test rows, got {len(test_rows)}"
+        assert Path(test_rows[0]["images"][0]).exists(), "Packed 224px JPEG thumbnail missing"
 
-        # 1. Test InMemorySearchSandbox & dynamic visual token savings on first episode
+        # 2. Test InMemorySearchSandbox & dynamic visual token savings
         ep0 = test_rows[0]
         gt0 = ep0["ground_truth"]
         items = [
@@ -45,12 +51,12 @@ def main() -> None:
         sb = InMemorySearchSandbox(items=items, max_turns=4)
         obs1 = sb.execute_raw(f'<tool_call>{{"name": "zoom_in", "arguments": {{"item_id": "{items[0].item_id}"}}}}</tool_call>')
         obs2 = sb.execute_raw(f'<tool_call>{{"name": "get_reviews", "arguments": {{"item_id": "{items[0].item_id}", "aspect": "slim"}}}}</tool_call>')
-        assert obs1 and obs1.ok and obs1.image_path, "zoom_in failed"
+        assert obs1 and obs1.ok and obs1.image_path and Path(obs1.image_path).exists(), "zoom_in failed"
         assert obs2 and obs2.ok, "get_reviews failed"
         actual_tok, static_tok, savings = sb.visual_token_savings_vs_static_hires()
         assert savings > 0.5, f"Expected >50% visual token savings, got {savings:.2%}"
 
-        # 2. Test List-wise Reward (oracle order vs reversed order)
+        # 3. Test List-wise Reward (oracle order vs reversed order)
         oracle_order = sorted(gt0["relevance_map"].keys(), key=lambda k: gt0["relevance_map"][k], reverse=True)
         bad_order = list(reversed(oracle_order))
         oracle_sol = f"<think>Checked zoom_in and reviews.</think><rank>{json.dumps(oracle_order)}</rank>"
@@ -61,7 +67,39 @@ def main() -> None:
         assert r_oracle["score"] > r_bad["score"], "Oracle ranking must outscore reversed ranking"
         assert abs(compute_score("amazon_esci_mm", oracle_sol, gt0, {"num_tool_calls": 2}) - r_oracle["score"]) < 1e-9
 
-        # 3. Test Difficulty-Bucketed Evaluator
+        # 4. Test CLI baseline runners (lexical + VLM dry_run)
+        subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "eval" / "run_retrieval_baselines.py"),
+                "--test_file",
+                str(test_path),
+                "--output_dir",
+                str(res_dir),
+                "--models",
+                "lexical",
+            ],
+            check=True,
+        )
+        subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "eval" / "run_vlm_baseline.py"),
+                "--model",
+                "Qwen/Qwen3-VL-30B-A3B-Instruct",
+                "--test_file",
+                str(test_path),
+                "--backend",
+                "dry_run",
+                "--output_dir",
+                str(res_dir),
+            ],
+            check=True,
+        )
+        assert (res_dir / "lexical_overlap_metrics.json").exists()
+        assert (res_dir / "qwen_qwen3-vl-30b-a3b-instruct_metrics.json").exists()
+
+        # 5. Test Difficulty-Bucketed Evaluator directly
         preds = {}
         for idx, row in enumerate(test_rows):
             rel_map = row["ground_truth"]["relevance_map"]
@@ -74,10 +112,9 @@ def main() -> None:
         summary = evaluate_predictions(test_rows, preds)
         assert "overall" in summary and "simple" in summary and "hard_visual_multi_constraint" in summary
 
-        print("=== SMOKE TEST PASSED ===")
+        print("=== COMMIT #01 + #02 SMOKE TEST PASSED ===")
         print(f"Visual token budget: dynamic={actual_tok} vs static_hires={static_tok} (savings={savings:.1%})")
         print(f"Reward check: oracle={r_oracle['score']:.4f} (ndcg={r_oracle['ndcg']:.4f}) > bad={r_bad['score']:.4f}")
-        print("Eval summary:", json.dumps(summary, indent=2))
 
 
 if __name__ == "__main__":
