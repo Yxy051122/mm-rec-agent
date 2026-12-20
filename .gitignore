@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+wandb/
+checkpoints/
+data/
+logs/
+*.parquet
+*.jsonl
+*.pt
+*.safetensors
+.DS_Store

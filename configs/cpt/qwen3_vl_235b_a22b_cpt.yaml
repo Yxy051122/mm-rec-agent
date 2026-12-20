@@ -1,0 +1,65 @@
+# Stage 1 Domain CPT — Flagship Track: Qwen3-VL-235B-A22B (MoE, 22B active)
+# Target hardware:
+#   - H100 cluster: 8~16 nodes x 8xH100 (64~128 GPUs)
+#   - GB200 NVL cluster: 1x NVL36 / NVL72 (preferred: EP=16/32 stays inside NVLink domain!)
+
+model:
+  name_or_path: Qwen/Qwen3-VL-235B-A22B-Instruct
+  architecture: qwen3_vl_moe
+  precision: fp8_hybrid             # Crucial for 235B MoE throughput on H100/GB200
+  sequence_packing: true
+
+parallelism:
+  backend: megatron_core
+  # ---- Preset A: 8~16 nodes x 8xH100 (IB interconnect) ----
+  # tensor_model_parallel_size: 4
+  # pipeline_model_parallel_size: 4
+  # virtual_pipeline_model_parallel_size: 4
+  # expert_model_parallel_size: 8   # Keep EP=8 intra-node NVLink where possible, or EP=16 with overlap
+  # ---- Preset B: GB200 NVL domain (large NVLink domain, 192GB HBM3e/GPU) ----
+  tensor_model_parallel_size: 4
+  pipeline_model_parallel_size: 2
+  virtual_pipeline_model_parallel_size: 4
+  expert_model_parallel_size: 16    # NVLink-domain All-to-All eliminates IB bottleneck
+  expert_tensor_parallel_size: 1
+  context_parallel_size: 1          # Raise to 2 if training 64K+ long user-history sequences
+  overlap_grad_reduce: true
+  overlap_param_gather: true
+  moe_overlap_alltoall: true
+  recompute_granularity: selective
+
+moe_stability:
+  moe_router_load_balancing_type: aux_loss
+  moe_aux_loss_coeff: 1.0e-3        # Keep gentle to avoid distorting pretrained expert specialization
+  moe_z_loss_coeff: 1.0e-4
+  moe_token_dispatcher_type: alltoall
+  moe_grouped_gemm: true
+  moe_router_dtype: fp32            # Always keep router gating logits in FP32!
+
+data:
+  max_seq_len: 16384
+  mix_ratios:
+    ecommerce_interleaved_domain: 0.60
+    general_multimodal_retention: 0.25
+    general_text_retention: 0.15
+  visual_budget:
+    min_pixels: 256 * 28 * 28
+    max_pixels: 1024 * 28 * 28
+
+optimization:
+  global_batch_size: 512
+  micro_batch_size: 1
+  total_tokens: 3_000_000_000       # 3B tokens (~24-40h on 64xH100 / NVL72)
+  lr_llm: 8.0e-6
+  lr_projector: 2.0e-5
+  lr_vit: 1.5e-6
+  vit_freeze_ratio: 0.10
+  min_lr_ratio: 0.10
+  warmup_ratio: 0.05
+  weight_decay: 0.1
+  grad_clip: 1.0
+
+logging:
+  eval_every_steps: 100
+  save_every_steps: 250
+  async_checkpointing: true         # Non-blocking async ckpt save for 235B weights

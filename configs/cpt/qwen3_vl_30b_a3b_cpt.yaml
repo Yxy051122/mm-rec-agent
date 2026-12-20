@@ -1,0 +1,60 @@
+# Stage 1 Domain CPT — Fast Ablation Track: Qwen3-VL-30B-A3B (MoE, 3B active)
+# Target hardware: 1x~2x (8xH100 80GB) or 1x GB200 node
+# Purpose: Sweep domain:general:text mix (40/60/80%), Interleaved vs Pair, & router balance before 235B run.
+
+model:
+  name_or_path: Qwen/Qwen3-VL-30B-A3B-Instruct
+  architecture: qwen3_vl_moe
+  precision: fp8_hybrid             # TransformerEngine FP8 on H100 / GB200 (fallback: bf16)
+  sequence_packing: true            # Varlen FlashAttn + block-diagonal mask across interleaved docs
+
+parallelism:
+  backend: megatron_core            # Use Megatron-Bridge / Pai-Megatron-Patch for Qwen3-VL MoE
+  tensor_model_parallel_size: 2
+  pipeline_model_parallel_size: 1
+  expert_model_parallel_size: 8     # Keep EP inside single 8-GPU NVLink domain for fast All-to-All
+  expert_tensor_parallel_size: 1
+  context_parallel_size: 1
+  recompute_granularity: selective
+
+moe_stability:
+  moe_router_load_balancing_type: aux_loss   # Monitor expert token drop & CV across visual vs text tokens
+  moe_aux_loss_coeff: 1.0e-3
+  moe_z_loss_coeff: 1.0e-4
+  moe_token_dispatcher_type: alltoall
+  moe_grouped_gemm: true
+  moe_permute_fusion: true
+
+data:
+  max_seq_len: 16384
+  mix_ratios:
+    ecommerce_interleaved_domain: 0.60
+    general_multimodal_retention: 0.25       # LLaVA-OneVision / PixMo / Cambrian subset
+    general_text_retention: 0.15             # FineWeb-Edu subset
+  visual_budget:
+    min_pixels: 256 * 28 * 28
+    max_pixels: 768 * 28 * 28
+
+optimization:
+  global_batch_size: 256
+  micro_batch_size: 2
+  total_tokens: 1_500_000_000       # 1.5B high-density tokens for rapid ablation
+  lr_llm: 1.5e-5
+  lr_projector: 3.0e-5
+  lr_vit: 2.0e-6                    # 0.13x LLM lr after warmup to prevent visual feature collapse
+  vit_freeze_ratio: 0.10            # Freeze ViT for first 10% steps (warmup projector + router alignment)
+  min_lr_ratio: 0.10
+  warmup_ratio: 0.05
+  weight_decay: 0.1
+  grad_clip: 1.0
+
+logging:
+  eval_every_steps: 200
+  save_every_steps: 500
+  track_metrics:
+    - lm_loss
+    - moe_aux_loss
+    - moe_router_entropy
+    - moe_max_to_mean_expert_load
+    - tflops_per_gpu
+    - mfu
