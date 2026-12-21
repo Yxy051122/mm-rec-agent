@@ -18,3 +18,9 @@ logs/
 *.tar
 *.jpg
 *.png
+.autopilot_*.json
+.autopilot_*.lock
+autopilot*.log
+ALERTS.md
+results/
+results_smoke/

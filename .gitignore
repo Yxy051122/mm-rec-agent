@@ -15,3 +15,8 @@ logs/
 .autopilot_state.json
 autopilot.log
 results/
+.autopilot_*.json
+.autopilot_*.lock
+autopilot*.log
+ALERTS.md
+results_smoke/
