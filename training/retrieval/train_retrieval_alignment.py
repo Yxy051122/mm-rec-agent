@@ -115,7 +115,7 @@ def run_gpu_alignment(
         try:
             import apple_bolt as bolt
 
-            bolt.send_metrics({"retrieval/infonce_loss": avg_loss}, step=step)
+            bolt.send_metrics({"retrieval/infonce_loss": avg_loss}, iteration=step)
         except Exception:
             pass
 

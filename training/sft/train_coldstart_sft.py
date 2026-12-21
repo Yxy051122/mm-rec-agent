@@ -88,7 +88,7 @@ def run_hf_sft(
         try:
             import apple_bolt as bolt
 
-            bolt.send_metrics({"sft/loss": avg}, step=step)
+            bolt.send_metrics({"sft/loss": avg}, iteration=step)
             bolt.checkpoint()
         except Exception:
             pass

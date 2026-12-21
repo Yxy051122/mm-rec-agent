@@ -12,7 +12,7 @@ VAL_PARQUET="${VAL_PARQUET:-/mnt/data/rl_test.parquet}"
 REWARD_PATH="${REWARD_PATH:-env/listwise_reward.py}"
 NNODES="${NNODES:-8}"
 GPUS_PER_NODE="${GPUS_PER_NODE:-8}"
-CKPT_DIR="${BOLT_CHECKPOINT_DIR:-/mnt/checkpoints}/verl_qwen3_vl_235b_a22b_dapo"
+CKPT_DIR="${IRISCTL_CHECKPOINT_DIR:-${BOLT_CHECKPOINT_DIR:-/mnt/checkpoints}}/verl_qwen3_vl_235b_a22b_dapo"
 mkdir -p "${CKPT_DIR}"
 
 # Auto-detect Actor Strategy (`megatron` only when Megatron-Core + TransformerEngine exist; else `fsdp2`)

@@ -39,7 +39,7 @@ pip_install() {
 # Optional datacenter wheelhouse pull (avoids external PyPI hits across Spot preemptions)
 if [[ -n "${ENV_WHEELHOUSE_TASK_ID:-}" ]] && [[ ! -f "${CACHE_ROOT}/wheelhouse/.ready" ]]; then
   mkdir -p "${CACHE_ROOT}/wheelhouse"
-  python3 -c "import apple_bolt as bolt; bolt.copy_artifacts('${ENV_WHEELHOUSE_TASK_ID}', src='wheelhouse', dst='${CACHE_ROOT}/wheelhouse')" || true
+  python3 -c "import apple_bolt as bolt; bolt.copy_artifacts('${ENV_WHEELHOUSE_TASK_ID}', dest='${CACHE_ROOT}/wheelhouse', src='wheelhouse')" || true
   touch "${CACHE_ROOT}/wheelhouse/.ready"
 fi
 

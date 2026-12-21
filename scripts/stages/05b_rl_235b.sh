@@ -12,9 +12,10 @@ export VAL_PARQUET=/mnt/data/rl_test.parquet
 
 bash scripts/launch_verl_on_batch.sh configs/rl/verl_dapo_qwen3_vl_235b_a22b.sh
 
+ARTIFACT_ROOT="${IRISCTL_SHARED_ARTIFACT_DIR:-${BOLT_ARTIFACT_DIR:-/mnt/artifacts}}"
 if [[ "${IRISCTL_ROLE_RANK:-0}" == "0" ]]; then
-  mkdir -p "${BOLT_ARTIFACT_DIR}/rl_235b"
-  cat > "${BOLT_ARTIFACT_DIR}/rl_235b/rl_235b_done.json" <<EOF
+  mkdir -p "${ARTIFACT_ROOT}/rl_235b"
+  cat > "${ARTIFACT_ROOT}/rl_235b/rl_235b_done.json" <<EOF
 {"status": "ok", "profile": "${PIPELINE_PROFILE:-full}", "model": "${MODEL_PATH}"}
 EOF
 fi

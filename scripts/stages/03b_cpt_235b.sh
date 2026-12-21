@@ -20,4 +20,8 @@ else
   MAX_SEQ_LEN=4096
 fi
 
-python3 training/cpt/launch_megatron_moe.py   --config configs/cpt/qwen3_vl_235b_a22b_cpt.yaml   --backend "${CPT_BACKEND:-auto}"   --data_dir /mnt/data/cpt_mix_60   --data_root /mnt/data   --save_dir "${BOLT_CHECKPOINT_DIR}/cpt_235b"   --artifact_dir "${BOLT_ARTIFACT_DIR}/cpt_235b"   --max_steps "${MAX_STEPS}"   --save_every "${SAVE_EVERY}"   --verify_resume_at "${VERIFY_RESUME}"   --max_seq_len "${MAX_SEQ_LEN}"
+ARTIFACT_ROOT="${IRISCTL_SHARED_ARTIFACT_DIR:-${BOLT_ARTIFACT_DIR:-/mnt/artifacts}}"
+CKPT_ROOT="${IRISCTL_CHECKPOINT_DIR:-${BOLT_CHECKPOINT_DIR:-/mnt/checkpoints}}"
+mkdir -p "${ARTIFACT_ROOT}/cpt_235b" "${CKPT_ROOT}/cpt_235b"
+
+python3 training/cpt/launch_megatron_moe.py   --config configs/cpt/qwen3_vl_235b_a22b_cpt.yaml   --backend "${CPT_BACKEND:-auto}"   --data_dir /mnt/data/cpt_mix_60   --data_root /mnt/data   --save_dir "${CKPT_ROOT}/cpt_235b"   --artifact_dir "${ARTIFACT_ROOT}/cpt_235b"   --max_steps "${MAX_STEPS}"   --save_every "${SAVE_EVERY}"   --verify_resume_at "${VERIFY_RESUME}"   --max_seq_len "${MAX_SEQ_LEN}"

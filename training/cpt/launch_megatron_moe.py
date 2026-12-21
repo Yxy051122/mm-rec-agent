@@ -73,7 +73,9 @@ def get_bolt_rank_info() -> Tuple[int, int, int]:
     try:
         import apple_bolt.batch.api as batch
 
-        return int(batch.role_rank()), int(batch.local_rank()), int(batch.world_size())
+        workers = [t for t in batch.distributed_tasklets() if t.role == "worker"]
+        if workers:
+            return int(batch.role_rank()), int(batch.local_rank()), len(workers)
     except Exception:
         return (
             int(os.environ.get("RANK", "0")),
@@ -130,7 +132,7 @@ def log_bolt_metrics(metrics: Dict[str, float], step: int, rank: int) -> None:
     try:
         import apple_bolt as bolt
 
-        bolt.send_metrics(metrics, step=step)
+        bolt.send_metrics(metrics, iteration=step)
     except Exception:
         pass
 
@@ -138,16 +140,20 @@ def log_bolt_metrics(metrics: Dict[str, float], step: int, rank: int) -> None:
 def report_bolt_checkpoint(step: int, rank: int) -> None:
     if rank != 0:
         return
+    in_batch = bool(os.environ.get("IRISCTL_TASK_POD") or os.environ.get("BOLT_BATCH_JOB_ID"))
+    if in_batch:
+        try:
+            import apple_bolt.batch.api as batch
+
+            batch.report_progress(float(step))
+            batch.checkpoint()
+            return
+        except Exception:
+            pass
     try:
         import apple_bolt as bolt
 
         bolt.checkpoint()
-    except Exception:
-        pass
-    try:
-        import apple_bolt.batch.api as batch
-
-        batch.report_progress(step)
     except Exception:
         pass
 

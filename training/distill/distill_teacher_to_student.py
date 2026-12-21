@@ -158,7 +158,7 @@ def run_gpu_distill(
         try:
             import apple_bolt as bolt
 
-            bolt.send_metrics({"distill/loss": avg}, step=step)
+            bolt.send_metrics({"distill/loss": avg}, iteration=step)
             bolt.checkpoint()
         except Exception:
             pass

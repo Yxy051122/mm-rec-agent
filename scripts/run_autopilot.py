@@ -281,21 +281,27 @@ def render_config_with_env(
     if kv_prefix:
         raw = raw.replace('command: "bash scripts/stages/', f'command: "{kv_prefix} bash scripts/stages/', 1)
 
-    # 4. HF_TOKEN injection (Bolt secret preferred; fallback to rendered-only environment_variables)
-    hf_secret_name = os.environ.get("BOLT_HF_SECRET_NAME", "").strip()
+    # 4. Persistent container environment_variables (/mnt NVMe HF cache + hf_transfer + optional HF_TOKEN)
+    env_block_items = [
+        ("HF_HOME", "/mnt/hf-cache"),
+        ("HUGGINGFACE_HUB_CACHE", "/mnt/hf-cache/hub"),
+        ("HF_HUB_ENABLE_HF_TRANSFER", "1"),
+    ]
     hf_token = _resolve_hf_token()
-    if spec.primitive == "task":
-        if hf_secret_name and "secrets:" not in raw:
-            raw += f"\nsecrets:\n  HF_TOKEN: {hf_secret_name}\n"
-        elif hf_token and "environment_variables:" not in raw:
-            raw += f'\nenvironment_variables:\n  HF_TOKEN: "{hf_token}"\n  HF_HUB_ENABLE_HF_TRANSFER: "1"\n'
-    else:
-        if hf_token and "environment_variables:" not in raw:
-            raw = raw.replace(
-                "    ports:\n",
-                f'    environment_variables:\n      HF_TOKEN: "{hf_token}"\n      HF_HUB_ENABLE_HF_TRANSFER: "1"\n    ports:\n',
-                1,
-            )
+    if hf_token:
+        env_block_items.append(("HF_TOKEN", hf_token))
+
+    if "environment_variables:" not in raw:
+        if spec.primitive == "task":
+            lines = ["", "environment_variables:"] + [f'  {k}: "{v}"' for k, v in env_block_items]
+            raw += "\n".join(lines) + "\n"
+        else:
+            lines = ["    environment_variables:"] + [f'      {k}: "{v}"' for k, v in env_block_items]
+            raw = raw.replace("    ports:\n", "\n".join(lines) + "\n    ports:\n", 1)
+
+    hf_secret_ns = os.environ.get("BOLT_SECRETS_NAMESPACE", "").strip()
+    if hf_secret_ns and "secrets:" not in raw:
+        raw += f"\nsecrets:\n  namespace: {hf_secret_ns}\n"
 
     tmp_dir = Path(tempfile.gettempdir()) / f"mm_rec_agent_bolt_cfgs_{profile}"
     tmp_dir.mkdir(parents=True, exist_ok=True)

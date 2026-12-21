@@ -122,7 +122,7 @@ def maybe_log_bolt_metrics(tag: str, summary: Dict[str, Any], avg_latency_ms: fl
                 f"{tag}/hard_ndcg@10": summary.get("hard_visual_multi_constraint", {}).get("ndcg@10", 0.0),
                 f"{tag}/avg_latency_ms": avg_latency_ms,
             },
-            step=0,
+            iteration=0,
         )
     except Exception:
         pass

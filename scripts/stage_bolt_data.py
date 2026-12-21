@@ -22,7 +22,11 @@ def stage_artifact(task_id: str, src: str, dst: str) -> None:
         import apple_bolt as bolt
 
         print(f"[stage_bolt_data] Pulling {task_id}:{src} -> {dst_path}...", flush=True)
-        bolt.copy_artifacts(task_id, src=src, dst=str(dst_path))
+        try:
+            bolt.copy_artifacts(task_id, dest=str(dst_path), src=src)
+        except Exception as task_exc:
+            print(f"[stage_bolt_data] bolt.copy_artifacts failed ({task_exc}); trying bolt.batch.copy_artifacts...", flush=True)
+            bolt.batch.copy_artifacts(task_id, src=src, dest=str(dst_path))
         marker.write_text("ok\n", encoding="utf-8")
         print(f"[stage_bolt_data] Completed staging {task_id}:{src}", flush=True)
 
