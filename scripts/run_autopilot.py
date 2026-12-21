@@ -675,6 +675,7 @@ def main() -> None:
     parser.add_argument("--status", action="store_true", help="Print current pipeline status table and exit.")
     parser.add_argument("--retry-stage", type=str, default="", help="Clear FAILED state for one stage_id so next tick resubmits it.")
     parser.add_argument("--reset-failed", action="store_true", help="Clear all FAILED stage entries so next tick resubmits them.")
+    parser.add_argument("--auto-promote-full", action="store_true", help="When --profile smoke finishes 100% green, automatically promote into --profile full.")
     parser.add_argument("--dry-run", action="store_true", help="Verify all 6 stages locally without submitting to Bolt.")
     parser.add_argument("--poll_sec", type=int, default=120, help="Polling interval in --watch mode.")
     parser.add_argument("--skip_git_push", action="store_true", help="Do not auto git commit/push milestones.")
@@ -727,7 +728,36 @@ def main() -> None:
                     break
                 time.sleep(args.poll_sec)
         else:
+            auto_promote = args.auto_promote_full or os.environ.get("AUTO_PROMOTE_FULL", "").strip().lower() in {"1", "true", "yes"}
+            if args.profile == "smoke" and auto_promote:
+                smoke_st = load_state("smoke")
+                if all(smoke_st.get("stages", {}).get(s.stage_id, {}).get("status") == "COMPLETED" for s in PIPELINE):
+                    marker = ROOT / ".smoke_promoted_to_full"
+                    if not marker.exists():
+                        marker.write_text(time.strftime("%Y-%m-%d %H:%M:%S") + "\n", encoding="utf-8")
+                        send_alert(
+                            "SMOKE 100% GREEN -> Auto-Promoting to FULL Flagship Run",
+                            "All 8 smoke stages passed! Automatically launching `--profile full` (5-8d unattended flagship run).",
+                            level="MILESTONE",
+                        )
+                    log("[auto-promote] All 8 smoke stages COMPLETED; ticking profile=full automatically.")
+                    rc = run_tick(bolt_bin, profile="full", skip_git_push=args.skip_git_push)
+                    sys.exit(rc)
+
             rc = run_tick(bolt_bin, profile=args.profile, skip_git_push=args.skip_git_push)
+            if rc == 0 and args.profile == "smoke" and auto_promote:
+                smoke_st = load_state("smoke")
+                if all(smoke_st.get("stages", {}).get(s.stage_id, {}).get("status") == "COMPLETED" for s in PIPELINE):
+                    marker = ROOT / ".smoke_promoted_to_full"
+                    if not marker.exists():
+                        marker.write_text(time.strftime("%Y-%m-%d %H:%M:%S") + "\n", encoding="utf-8")
+                        send_alert(
+                            "SMOKE 100% GREEN -> Auto-Promoting to FULL Flagship Run",
+                            "All 8 smoke stages passed! Automatically launching `--profile full` (5-8d unattended flagship run).",
+                            level="MILESTONE",
+                        )
+                    log("[auto-promote] Smoke just finished 100% green; immediately kicking off profile=full!")
+                    rc = run_tick(bolt_bin, profile="full", skip_git_push=args.skip_git_push)
             sys.exit(rc)
 
 

@@ -20,3 +20,4 @@ results/
 autopilot*.log
 ALERTS.md
 results_smoke/
+.smoke_promoted_to_full
