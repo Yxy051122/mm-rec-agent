@@ -294,7 +294,7 @@ def render_config_with_env(
     env_block_items = [
         ("HF_HOME", "/mnt/hf-cache"),
         ("HUGGINGFACE_HUB_CACHE", "/mnt/hf-cache/hub"),
-        ("HF_HUB_ENABLE_HF_TRANSFER", "1"),
+        ("HF_XET_HIGH_PERFORMANCE", "1"),
     ]
     hf_token = _resolve_hf_token()
     if hf_token:

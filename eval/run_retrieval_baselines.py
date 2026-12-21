@@ -99,6 +99,7 @@ def run_bge_reranker(
 def run_siglip_dual_encoder(
     test_rows: List[Dict[str, Any]],
     model_name: str = "google/siglip-so400m-patch14-384",
+    data_root: Path | None = None,
 ) -> Dict[str, Dict[str, Any]]:
     import torch
     from PIL import Image
@@ -156,7 +157,7 @@ def main() -> None:
         preds = run_bge_reranker(test_rows)
         _save_result("bge_reranker_v2_m3", evaluate_predictions(test_rows, preds), preds, out_dir)
     if "siglip" in args.models:
-        preds = run_siglip_dual_encoder(test_rows)
+        preds = run_siglip_dual_encoder(test_rows, data_root=Path(args.test_file).parent)
         _save_result("siglip_so400m", evaluate_predictions(test_rows, preds), preds, out_dir)
 
 

@@ -141,7 +141,7 @@ def main() -> None:
     if args.backend == "dry_run":
         preds, avg_ms = run_dry_run(test_rows)
     else:
-        preds, avg_ms = run_vllm_offline(args.model, test_rows, tp=args.tp)
+        preds, avg_ms = run_vllm_offline(args.model, test_rows, tp=args.tp, data_root=Path(args.test_file).parent)
 
     summary = evaluate_predictions(test_rows, preds)
     summary["avg_latency_ms"] = round(avg_ms, 2)
