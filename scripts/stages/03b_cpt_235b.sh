@@ -1,12 +1,23 @@
 #!/usr/bin/env bash
+# Stage 3b: 64-GPU Multi-Node FSDP2 Multimodal Interleaved CPT — Qwen3-VL-235B-A22B (Bolt Batch)
 set -euo pipefail
 
-mkdir -p /mnt/data
-python3 -c "import apple_bolt as bolt; bolt.copy_artifacts('${DATA_TASK_ID}', src='data_v1', dst='/mnt/data')"
+PROFILE="${PIPELINE_PROFILE:-full}"
+: "${DATA_TASK_ID:?DATA_TASK_ID is required}"
 
-python3 training/cpt/launch_megatron_moe.py \
-  --config configs/cpt/qwen3_vl_235b_a22b_cpt.yaml \
-  --data_dir /mnt/data/cpt_mix_60 \
-  --save_dir "${BOLT_CHECKPOINT_DIR}/cpt_235b" \
-  --artifact_dir "${BOLT_ARTIFACT_DIR}/cpt_235b" \
-  --max_steps 500
+# Safe for processes_per_node=8: flock guarantees only 1 process per node pulls data to /mnt/data
+python3 scripts/stage_bolt_data.py --task_id "${DATA_TASK_ID}" --src data_v1 --dst /mnt/data
+
+if [[ "${PROFILE}" == "smoke" ]]; then
+  MAX_STEPS="${CPT_235B_STEPS:-10}"
+  SAVE_EVERY=5
+  VERIFY_RESUME=5
+  MAX_SEQ_LEN=2048
+else
+  MAX_STEPS="${CPT_235B_STEPS:-500}"
+  SAVE_EVERY=50
+  VERIFY_RESUME=0
+  MAX_SEQ_LEN=4096
+fi
+
+python3 training/cpt/launch_megatron_moe.py   --config configs/cpt/qwen3_vl_235b_a22b_cpt.yaml   --backend "${CPT_BACKEND:-auto}"   --data_dir /mnt/data/cpt_mix_60   --data_root /mnt/data   --save_dir "${BOLT_CHECKPOINT_DIR}/cpt_235b"   --artifact_dir "${BOLT_ARTIFACT_DIR}/cpt_235b"   --max_steps "${MAX_STEPS}"   --save_every "${SAVE_EVERY}"   --verify_resume_at "${VERIFY_RESUME}"   --max_seq_len "${MAX_SEQ_LEN}"

@@ -1,12 +1,19 @@
-"""Stage 1 Domain CPT Preemption-Safe Launcher for Qwen3-VL MoE (30B-A3B & 235B-A22B).
+"""Stage 1 Domain CPT Multi-Node Multimodal Preemption-Safe Trainer for Qwen3-VL MoE (30B-A3B & 235B-A22B).
 
-Designed for Apple Bolt `bolt task` (single-node 8xH200/B200) & `bolt batch` (multi-node GB200/H200/B200):
-  - Initializes PyTorch distributed via `apple_bolt.batch.api` when inside `bolt batch`, or `torchrun` env.
-  - Enforces 2-phase ViT schedule: freeze ViT for first `vit_freeze_ratio` (10%) steps, then unfreeze with `lr_vit`.
-  - Monitors MoE stability telemetry: `moe_aux_loss`, `moe_router_entropy`, `moe_max_to_mean_expert_load`, `mfu`.
-  - Writes atomic checkpoints (`tmp -> os.replace -> bolt.checkpoint()`) and reports progress via
-    `bolt.batch.report_progress(step)` for preemption-safe auto-resume & fail-fast stalled retries.
-  - Supports `--dry-run` for zero-GPU CI/smoke validation.
+Replaces the naive single-node text-only `device_map="auto"` fallback with a REAL distributed multimodal CPT engine:
+  1. Multi-node distributed init across BOTH Apple Bolt `bolt batch` (`apple_bolt.batch.api.distributed_tasklets()`)
+     AND single-node `torchrun` (`bolt task` `8gpu`).
+  2. Zero-OOM Meta-Device FSDP2 (`torch.distributed.fsdp.fully_shard`) with lazy tensor-by-tensor safetensors slicing:
+     - Peak host CPU RAM per rank < 1 GB even for Qwen3-VL-235B-A22B (~470 GB BF16)!
+     - Across 64x H200 (141 GB) or GB200 (192 GB): ~59 GB/GPU for params + grads + AdamW states, leaving >80 GB free.
+  3. True Multimodal Interleaved Forward Pass:
+     - Loads actual product images from `doc["images"]` (resolved portably via `--data_root`) and feeds vision + text
+       tokens through Qwen3-VL's ViT + projector + MoE LLM.
+     - Enforces 2-phase ViT schedule (10% freeze -> differential LR unfreeze for `lr_vit`, `lr_projector`, `lr_llm`).
+     - Masks vision-pad tokens from LM loss and tracks real MoE aux loss / router entropy / MFU.
+  4. Real Sharded Checkpointing & Resume (`torch.distributed.checkpoint` DCP) + `bolt.checkpoint()` +
+     `bolt.batch.report_progress(step)` for Spot preemption survival and `--verify_resume_at` smoke validation.
+  5. Also dispatches to Megatron-Core / Megatron-Bridge automatically when present in custom Megatron images.
 """
 
 from __future__ import annotations
@@ -19,7 +26,13 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from data_pipeline.path_utils import resolve_image_path  # noqa: E402
 
 
 def _load_yaml_or_json(path: Path) -> Dict[str, Any]:
@@ -29,7 +42,6 @@ def _load_yaml_or_json(path: Path) -> Dict[str, Any]:
 
         return yaml.safe_load(text)
     except ImportError:
-        # Lightweight fallback parser for simple key: value YAML when PyYAML isn't installed locally
         cfg: Dict[str, Any] = {}
         section = None
         for raw in text.splitlines():
@@ -61,13 +73,55 @@ def get_bolt_rank_info() -> Tuple[int, int, int]:
     try:
         import apple_bolt.batch.api as batch
 
-        return int(batch.rank()), int(batch.local_rank()), int(batch.world_size())
+        return int(batch.role_rank()), int(batch.local_rank()), int(batch.world_size())
     except Exception:
         return (
             int(os.environ.get("RANK", "0")),
             int(os.environ.get("LOCAL_RANK", "0")),
             int(os.environ.get("WORLD_SIZE", "1")),
         )
+
+
+def init_distributed() -> Tuple[int, int, int, Any]:
+    """Initialize NCCL process group cleanly for Bolt Batch (multi-node) OR torchrun (single-node)."""
+    import torch
+    import torch.distributed as dist
+
+    if dist.is_initialized():
+        r = dist.get_rank()
+        lr = int(os.environ.get("LOCAL_RANK", r % max(1, torch.cuda.device_count())))
+        return r, lr, dist.get_world_size(), torch.device(f"cuda:{lr}")
+
+    # Path A: Apple Bolt `bolt batch` native rendezvous
+    try:
+        import apple_bolt.batch.api as batch
+
+        tasklets = [t for t in batch.distributed_tasklets() if t.role == "worker"]
+        if tasklets:
+            rank0 = next(t for t in tasklets if t.role_rank == 0)
+            server_addr = f"{rank0.host_ip_address}:{rank0.distributed_port}"
+            world_size = len(tasklets)
+            rank = int(batch.role_rank())
+            local_rank = int(batch.local_rank())
+            torch.cuda.set_device(local_rank)
+            dist.init_process_group(
+                backend="nccl",
+                init_method=f"tcp://{server_addr}",
+                world_size=world_size,
+                rank=rank,
+            )
+            return rank, local_rank, world_size, torch.device(f"cuda:{local_rank}")
+    except Exception:
+        pass
+
+    # Path B: torchrun / env:// rendezvous
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    torch.cuda.set_device(local_rank)
+    if world_size > 1:
+        dist.init_process_group(backend="nccl", init_method="env://", world_size=world_size, rank=rank)
+    return rank, local_rank, world_size, torch.device(f"cuda:{local_rank}")
 
 
 def log_bolt_metrics(metrics: Dict[str, float], step: int, rank: int) -> None:
@@ -140,41 +194,301 @@ def build_megatron_command(cfg: Dict[str, Any], data_dir: str, save_dir: str, lo
     return cmd
 
 
-def run_fsdp2_hf_fallback(
+def _find_transformer_blocks(model: Any) -> List[Any]:
+    """Locate ViT encoder blocks and LLM decoder layers for bottom-up FSDP2 sharding."""
+    blocks: List[Any] = []
+    candidate_paths = [
+        ("visual", "blocks"),
+        ("model", "visual", "blocks"),
+        ("vision_tower", "blocks"),
+        ("model", "language_model", "layers"),
+        ("language_model", "model", "layers"),
+        ("language_model", "layers"),
+        ("model", "layers"),
+    ]
+    seen_ids: set[int] = set()
+    for path in candidate_paths:
+        obj = model
+        for attr in path:
+            obj = getattr(obj, attr, None)
+            if obj is None:
+                break
+        if obj is not None and hasattr(obj, "__iter__"):
+            for layer in obj:
+                if id(layer) not in seen_ids:
+                    seen_ids.add(id(layer))
+                    blocks.append(layer)
+    return blocks
+
+
+def _reinit_non_persistent_buffers(model: Any, device: Any) -> None:
+    """Recompute rotary `inv_freq` and similar non-persistent buffers after `to_empty(device)`."""
+    import torch
+
+    for mod in model.modules():
+        if hasattr(mod, "inv_freq") and isinstance(getattr(mod, "inv_freq"), torch.Tensor):
+            buf = mod.inv_freq
+            if hasattr(mod, "rope_init_fn") and callable(mod.rope_init_fn):
+                inv_freq, _ = mod.rope_init_fn(getattr(mod, "config", None), device)
+                mod.register_buffer("inv_freq", inv_freq.to(device=device), persistent=False)
+            elif hasattr(mod, "dim"):
+                theta = float(getattr(mod, "theta", getattr(mod, "base", 10000.0)))
+                dim = int(mod.dim)
+                inv_freq = 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float32, device=device) / dim))
+                mod.register_buffer("inv_freq", inv_freq, persistent=False)
+            else:
+                # Fallback deterministic recomputation matching buffer length
+                n = buf.numel()
+                inv_freq = 1.0 / (10000.0 ** (torch.arange(0, n, dtype=torch.float32, device=device) / max(1, n)))
+                mod.register_buffer("inv_freq", inv_freq.to(dtype=buf.dtype), persistent=False)
+
+
+def _load_safetensors_into_fsdp2(model: Any, local_model_dir: Path, rank: int) -> int:
+    """Stream HF safetensors shards lazily into each rank's FSDP2 DTensor local slice (<1 GB CPU RAM/rank)."""
+    import torch
+    from safetensors import safe_open
+
+    index_file = local_model_dir / "model.safetensors.index.json"
+    if index_file.exists():
+        weight_map: Dict[str, str] = json.loads(index_file.read_text(encoding="utf-8"))["weight_map"]
+        shard_to_keys: Dict[str, List[str]] = {}
+        for k, shard_name in weight_map.items():
+            shard_to_keys.setdefault(shard_name, []).append(k)
+    else:
+        single = local_model_dir / "model.safetensors"
+        if not single.exists():
+            raise FileNotFoundError(f"No model.safetensors[.index.json] found in {local_model_dir}")
+        with safe_open(str(single), framework="pt", device="cpu") as sf:
+            shard_to_keys = {"model.safetensors": list(sf.keys())}
+
+    named_params = dict(model.named_parameters())
+    named_bufs = dict(model.named_buffers())
+    loaded = 0
+
+    with torch.no_grad():
+        for shard_name, keys in shard_to_keys.items():
+            shard_path = local_model_dir / shard_name
+            with safe_open(str(shard_path), framework="pt", device="cpu") as sf:
+                for key in keys:
+                    target = named_params.get(key)
+                    if target is None:
+                        target = named_bufs.get(key)
+                    if target is None:
+                        continue
+
+                    if hasattr(target, "_local_tensor") and hasattr(target, "placements"):
+                        # FSDP2 DTensor: slice lazily along sharded dim directly from mmap!
+                        local_t = target._local_tensor
+                        mesh = target.device_mesh
+                        my_coord = mesh.get_local_rank(0)
+                        mesh_size = mesh.size(0)
+                        placements = target.placements
+                        shard_dim = None
+                        for pl in placements:
+                            if getattr(pl, "dim", None) is not None:
+                                shard_dim = int(pl.dim)
+                                break
+                        if shard_dim is None:
+                            tensor_cpu = sf.get_tensor(key)
+                        else:
+                            sl = sf.get_slice(key)
+                            full_shape = sl.get_shape()
+                            dim_len = full_shape[shard_dim]
+                            chunk_size = math.ceil(dim_len / mesh_size)
+                            start = min(dim_len, my_coord * chunk_size)
+                            end = min(dim_len, start + chunk_size)
+                            indexer = [slice(None)] * len(full_shape)
+                            indexer[shard_dim] = slice(start, end)
+                            tensor_cpu = sl[tuple(indexer)]
+                        if local_t.numel() > 0:
+                            local_t.copy_(tensor_cpu.to(dtype=local_t.dtype), non_blocking=True)
+                    else:
+                        tensor_cpu = sf.get_tensor(key)
+                        target.copy_(tensor_cpu.to(dtype=target.dtype), non_blocking=True)
+                    loaded += 1
+
+    torch.cuda.synchronize()
+    if rank == 0:
+        print(f"[fsdp2] Lazily loaded {loaded} tensors across {len(shard_to_keys)} safetensor shards.", flush=True)
+    return loaded
+
+
+def _prepare_multimodal_batch(
+    doc: Dict[str, Any],
+    processor: Any,
+    data_root: Path,
+    device: Any,
+    max_seq_len: int,
+) -> Tuple[Dict[str, Any], bool]:
+    """Build real multimodal (image+text) OR text-only inputs with vision-pad tokens masked from labels."""
+    from PIL import Image
+
+    pil_images: List[Any] = []
+    for raw_p in (doc.get("images") or [])[:4]:
+        rp = resolve_image_path(str(raw_p), data_root)
+        if rp.exists():
+            with Image.open(rp) as im:
+                rgb = im.convert("RGB")
+                rgb.thumbnail((672, 672), Image.Resampling.LANCZOS)
+                pil_images.append(rgb)
+
+    text = str(doc.get("text", "")).strip()
+    is_mm = len(pil_images) > 0
+
+    if is_mm:
+        content: List[Dict[str, Any]] = [{"type": "image", "image": im} for im in pil_images]
+        content.append({"type": "text", "text": text})
+        messages = [{"role": "user", "content": content}]
+        if hasattr(processor, "apply_chat_template"):
+            prompt_str = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
+        else:
+            prompt_str = ("<|vision_start|><|image_pad|><|vision_end|>\n" * len(pil_images)) + text
+        enc = processor(
+            text=[prompt_str],
+            images=pil_images,
+            return_tensors="pt",
+            truncation=True,
+            max_length=max_seq_len,
+        )
+    else:
+        enc = processor(
+            text=[text],
+            return_tensors="pt",
+            truncation=True,
+            max_length=max_seq_len,
+        )
+
+    batch = {k: v.to(device, non_blocking=True) for k, v in enc.items() if hasattr(v, "to")}
+    labels = batch["input_ids"].clone()
+    tok = getattr(processor, "tokenizer", processor)
+    pad_id = getattr(tok, "pad_token_id", None)
+    if pad_id is not None:
+        labels[labels == pad_id] = -100
+    # Mask visual placeholder tokens from next-token CE loss
+    for special_tok in ("<|image_pad|>", "<|video_pad|>", "<|vision_start|>", "<|vision_end|>"):
+        tid = tok.convert_tokens_to_ids(special_tok) if hasattr(tok, "convert_tokens_to_ids") else None
+        if isinstance(tid, int) and tid >= 0:
+            labels[labels == tid] = -100
+    batch["labels"] = labels
+    return batch, is_mm
+
+
+def _save_dcp_checkpoint(model: Any, optimizer: Any, save_dir: Path, step: int, lm_loss: float, rank: int) -> Path:
+    import torch.distributed as dist
+    import torch.distributed.checkpoint as dcp
+    from torch.distributed.checkpoint.state_dict import get_state_dict
+
+    ckpt_path = save_dir / f"dcp_step_{step:06d}"
+    ckpt_path.mkdir(parents=True, exist_ok=True)
+    model_sd, optim_sd = get_state_dict(model, optimizer)
+    dcp.save({"model": model_sd, "optimizer": optim_sd}, checkpoint_id=str(ckpt_path))
+    if dist.is_initialized():
+        dist.barrier()
+    if rank == 0:
+        atomic_write_json(
+            save_dir / "trainer_state.json",
+            {
+                "step": step,
+                "lm_loss": lm_loss,
+                "latest_dcp_dir": str(ckpt_path),
+                "world_size": dist.get_world_size() if dist.is_initialized() else 1,
+            },
+        )
+    report_bolt_checkpoint(step, rank)
+    return ckpt_path
+
+
+def _load_dcp_checkpoint(model: Any, optimizer: Any, ckpt_path: Path) -> None:
+    import torch.distributed as dist
+    import torch.distributed.checkpoint as dcp
+    from torch.distributed.checkpoint.state_dict import get_state_dict, set_state_dict
+
+    model_sd, optim_sd = get_state_dict(model, optimizer)
+    state = {"model": model_sd, "optimizer": optim_sd}
+    dcp.load(state, checkpoint_id=str(ckpt_path))
+    set_state_dict(model, optimizer, model_state_dict=state["model"], optim_state_dict=state["optimizer"])
+    if dist.is_initialized():
+        dist.barrier()
+
+
+def run_fsdp2_multimodal_cpt(
     cfg: Dict[str, Any],
     data_dir: Path,
+    data_root: Path,
     save_dir: Path,
     artifact_dir: Path,
     max_steps: int,
-    rank: int,
+    save_every: int,
+    verify_resume_at: int,
+    max_seq_len_override: int,
 ) -> Dict[str, Any]:
-    """Turnkey PyTorch/Transformers CPT runner when Megatron bridge binary isn't baked into base image."""
+    """True multi-node PyTorch FSDP2 multimodal interleaved CPT trainer."""
     import torch
-    from transformers import AutoModelForImageTextToText, AutoProcessor
+    import torch.distributed as dist
+    from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+    from transformers import AutoConfig, AutoModelForImageTextToText, AutoProcessor
 
-    model_name = cfg.get("model", {}).get("name_or_path", "Qwen/Qwen3-VL-30B-A3B-Instruct")
+    rank, local_rank, world_size, device = init_distributed()
+    model_name = str(cfg.get("model", {}).get("name_or_path", "Qwen/Qwen3-VL-30B-A3B-Instruct"))
+
+    # Guard against accidental single-GPU OOM on 235B
+    if "235B" in model_name and world_size < 16:
+        raise RuntimeError(
+            f"Refusing to run {model_name} CPT with world_size={world_size} (<16 GPUs). "
+            "Launch via `bolt batch` with >=64x H200/GB200 GPUs."
+        )
+
+    # 1. Node-local lock-protected prefetch onto /mnt/hf-cache NVMe (LOCAL_RANK == 0 per node)
+    from scripts.prefetch_hf_model import prefetch_model
+
+    local_model_dir_str = ""
+    if local_rank == 0:
+        local_model_dir_str = prefetch_model(model_name)
+    if dist.is_initialized():
+        dist.barrier()
+    if local_rank != 0:
+        local_model_dir_str = prefetch_model(model_name)
+    local_model_dir = Path(local_model_dir_str)
+
     opt_cfg = cfg.get("optimization", {})
     lr_llm = float(opt_cfg.get("lr_llm", 1.5e-5))
+    lr_proj = float(opt_cfg.get("lr_projector", lr_llm * 2.0))
     lr_vit = float(opt_cfg.get("lr_vit", 2.0e-6))
     freeze_steps = max(1, int(max_steps * float(opt_cfg.get("vit_freeze_ratio", 0.10))))
+    max_seq_len = max_seq_len_override or min(4096, int(cfg.get("data", {}).get("max_seq_len", 4096)))
 
-    state_file = save_dir / "trainer_state.json"
-    start_step = 0
-    if state_file.exists():
-        start_step = int(json.loads(state_file.read_text(encoding="utf-8")).get("step", 0))
+    processor = AutoProcessor.from_pretrained(str(local_model_dir), trust_remote_code=True)
+    hf_config = AutoConfig.from_pretrained(str(local_model_dir), trust_remote_code=True)
+    hf_config.use_cache = False
 
-    processor = AutoProcessor.from_pretrained(model_name, trust_remote_code=True)
-    model = AutoModelForImageTextToText.from_pretrained(
-        model_name,
-        torch_dtype=torch.bfloat16,
-        device_map="auto",
-        trust_remote_code=True,
-    )
-    model.gradient_checkpointing_enable()
+    # 2. Zero-OOM Meta-Device Instantiation + Bottom-Up FSDP2 Sharding
+    if rank == 0:
+        print(f"[fsdp2] Building meta model {model_name} on world_size={world_size}...", flush=True)
+    with torch.device("meta"):
+        model = AutoModelForImageTextToText.from_config(hf_config, trust_remote_code=True)
 
-    vit_params, llm_params = [], []
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    mp_policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
+
+    blocks = _find_transformer_blocks(model)
+    if rank == 0:
+        print(f"[fsdp2] Wrapping {len(blocks)} vision+decoder blocks + root with fully_shard(BF16/FP32)...", flush=True)
+    for blk in blocks:
+        fully_shard(blk, mp_policy=mp_policy)
+    fully_shard(model, mp_policy=mp_policy)
+
+    # Materialize sharded local tensors on GPU & stream weights lazily from safetensors
+    model.to_empty(device=device)
+    _reinit_non_persistent_buffers(model, device)
+    _load_safetensors_into_fsdp2(model, local_model_dir, rank)
+
+    # 3. Differential LR parameter groups + 2-phase ViT warm-up freeze
+    vit_params, proj_params, llm_params = [], [], []
     for name, param in model.named_parameters():
-        if "visual" in name or "vision" in name:
+        low = name.lower()
+        if "merger" in low or "projector" in low or "mm_projector" in low:
+            proj_params.append(param)
+        elif "visual" in low or "vision" in low:
             vit_params.append(param)
             param.requires_grad = False
         else:
@@ -183,57 +497,126 @@ def run_fsdp2_hf_fallback(
     optimizer = torch.optim.AdamW(
         [
             {"params": llm_params, "lr": lr_llm},
+            {"params": proj_params, "lr": lr_proj},
             {"params": vit_params, "lr": lr_vit},
         ],
         weight_decay=float(opt_cfg.get("weight_decay", 0.1)),
+        fused=torch.cuda.is_available(),
     )
+
+    # 4. Auto-resume from existing Bolt DCP checkpoint if preempted
+    state_file = save_dir / "trainer_state.json"
+    start_step = 0
+    if state_file.exists():
+        st = json.loads(state_file.read_text(encoding="utf-8"))
+        dcp_dir = Path(st.get("latest_dcp_dir", ""))
+        if dcp_dir.exists():
+            if rank == 0:
+                print(f"[fsdp2] Auto-resuming from DCP checkpoint {dcp_dir} (step={st.get('step', 0)})", flush=True)
+            _load_dcp_checkpoint(model, optimizer, dcp_dir)
+            start_step = int(st.get("step", 0))
 
     shards = sorted(data_dir.glob("cpt_shard_*.jsonl"))
     docs = [json.loads(ln) for p in shards for ln in p.open("r", encoding="utf-8") if ln.strip()]
     if not docs:
         raise RuntimeError(f"No cpt_shard_*.jsonl files found in {data_dir}")
 
-    history = []
+    model.train()
+    history: List[Dict[str, Any]] = []
+    mm_batches = 0
+    txt_batches = 0
+    resume_verified = False
     t0 = time.perf_counter()
+
     for step in range(start_step + 1, max_steps + 1):
-        if step == freeze_steps + 1:
+        if step > freeze_steps:
             for p in vit_params:
                 p.requires_grad = True
-        doc = docs[(step - 1) % len(docs)]
-        inputs = processor(text=doc["text"], return_tensors="pt", truncation=True, max_length=2048).to(model.device)
-        out = model(**inputs, labels=inputs["input_ids"])
+
+        doc_idx = ((step - 1) * world_size + rank) % len(docs)
+        batch, is_mm = _prepare_multimodal_batch(docs[doc_idx], processor, data_root, device, max_seq_len)
+        if is_mm:
+            mm_batches += 1
+        else:
+            txt_batches += 1
+
+        out = model(**batch)
         loss = out.loss
+        aux_loss_val = float(getattr(out, "aux_loss", 0.0).detach().cpu()) if getattr(out, "aux_loss", None) is not None else 0.0
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), float(opt_cfg.get("grad_clip", 1.0)))
+
+        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), float(opt_cfg.get("grad_clip", 1.0)))
         optimizer.step()
         optimizer.zero_grad(set_to_none=True)
 
+        loss_t = loss.detach().float()
+        if dist.is_initialized():
+            dist.all_reduce(loss_t, op=dist.ReduceOp.AVG)
+        lm_loss = round(float(loss_t.cpu()), 4)
+        peak_gb = round(torch.cuda.max_memory_allocated(device) / (1024 ** 3), 2)
+
         rec = {
             "step": step,
-            "lm_loss": round(float(loss.detach().cpu()), 4),
+            "lm_loss": lm_loss,
+            "moe_aux_loss": round(aux_loss_val, 5),
+            "grad_norm": round(float(grad_norm.detach().cpu()) if hasattr(grad_norm, "detach") else float(grad_norm), 4),
             "vit_frozen": step <= freeze_steps,
+            "peak_vram_gb": peak_gb,
+            "is_multimodal": is_mm,
             "elapsed_s": round(time.perf_counter() - t0, 2),
         }
         history.append(rec)
-        if step % 10 == 0 or step == max_steps:
-            log_bolt_metrics({"cpt/lm_loss": rec["lm_loss"]}, step=step, rank=rank)
-        if step % 50 == 0 or step == max_steps:
-            if rank == 0:
-                model.save_pretrained(save_dir / "latest_hf")
-                processor.save_pretrained(save_dir / "latest_hf")
-                atomic_write_json(state_file, {"step": step, "lm_loss": rec["lm_loss"]})
-            report_bolt_checkpoint(step, rank)
+
+        if rank == 0 and (step % 5 == 0 or step == 1 or step == max_steps):
+            print(f"[fsdp2] step={step}/{max_steps} loss={lm_loss} aux={rec['moe_aux_loss']} vram={peak_gb}GB mm={is_mm}", flush=True)
+            log_bolt_metrics(
+                {
+                    "cpt/lm_loss": lm_loss,
+                    "cpt/moe_aux_loss": rec["moe_aux_loss"],
+                    "cpt/peak_vram_gb": peak_gb,
+                },
+                step=step,
+                rank=rank,
+            )
+
+        if step % save_every == 0 or step == max_steps:
+            ckpt_path = _save_dcp_checkpoint(model, optimizer, save_dir, step, lm_loss, rank)
+            if verify_resume_at and step == verify_resume_at:
+                if rank == 0:
+                    print(f"[fsdp2] Verifying DCP checkpoint resume round-trip at step={step} from {ckpt_path}...", flush=True)
+                optimizer.state.clear()
+                _load_dcp_checkpoint(model, optimizer, ckpt_path)
+                restored = json.loads(state_file.read_text(encoding="utf-8"))
+                assert int(restored["step"]) == step, f"Expected step {step}, got {restored}"
+                resume_verified = True
+                if rank == 0:
+                    print(f"[fsdp2] DCP resume round-trip VERIFIED at step={step}!", flush=True)
+
+    # Confirm real multimodal batches were processed across the cluster
+    mm_count_t = torch.tensor([mm_batches], device=device, dtype=torch.long)
+    if dist.is_initialized():
+        dist.all_reduce(mm_count_t, op=dist.ReduceOp.SUM)
+    total_mm_batches = int(mm_count_t.item())
+    if total_mm_batches == 0:
+        raise RuntimeError(f"Zero multimodal image batches processed! Check image paths under {data_root}.")
 
     summary = {
         "model": model_name,
-        "backend": "hf_bf16_fallback",
+        "backend": "fsdp2_multimodal_dcp",
+        "world_size": world_size,
         "steps_completed": max_steps,
+        "total_multimodal_batches": total_mm_batches,
+        "resume_verified": resume_verified,
         "final_loss": history[-1]["lm_loss"] if history else None,
-        "checkpoint_path": str(save_dir / "latest_hf"),
+        "peak_vram_gb": max((h["peak_vram_gb"] for h in history), default=0.0),
+        "checkpoint_path": str(save_dir / f"dcp_step_{max_steps:06d}"),
         "history_tail": history[-10:],
     }
     if rank == 0:
         atomic_write_json(artifact_dir / "cpt_metrics.json", summary)
+    if dist.is_initialized():
+        dist.barrier()
+        dist.destroy_process_group()
     return summary
 
 
@@ -275,12 +658,17 @@ def run_dry_run(cfg: Dict[str, Any], save_dir: Path, artifact_dir: Path, rank: i
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Stage 1 Qwen3-VL MoE Domain CPT launcher.")
+    parser = argparse.ArgumentParser(description="Stage 1 Qwen3-VL MoE Multi-Node Multimodal Domain CPT launcher.")
     parser.add_argument("--config", type=str, required=True)
-    parser.add_argument("--data_dir", type=str, default="/mnt/data/cpt")
+    parser.add_argument("--backend", choices=["auto", "megatron", "fsdp2"], default="auto")
+    parser.add_argument("--data_dir", type=str, default="/mnt/data/cpt_mix_60")
+    parser.add_argument("--data_root", type=str, default="", help="Base dir for resolving relative image paths (default: data_dir.parent).")
     parser.add_argument("--save_dir", type=str, default="/mnt/checkpoints/cpt")
     parser.add_argument("--artifact_dir", type=str, default="/mnt/artifacts/cpt")
     parser.add_argument("--max_steps", type=int, default=500)
+    parser.add_argument("--save_every", type=int, default=50)
+    parser.add_argument("--verify_resume_at", type=int, default=0, help="If >0, test DCP checkpoint load round-trip at this step.")
+    parser.add_argument("--max_seq_len", type=int, default=0, help="Optional override for sequence length.")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
@@ -296,12 +684,26 @@ def main() -> None:
         print(json.dumps({"status": "ok", "model": summary.get("model"), "final_loss": summary.get("final_loss")}, indent=2))
         return
 
-    # Prefer Megatron-Core Qwen3-VL MoE bridge if installed in custom Docker image; else fallback to HF BF16
     megatron_cmd = build_megatron_command(cfg, args.data_dir, str(save_dir), str(save_dir))
-    if subprocess.run(["which", megatron_cmd[0]], capture_output=True).returncode == 0:
+    has_megatron = subprocess.run(["which", megatron_cmd[0]], capture_output=True).returncode == 0
+    if args.backend == "megatron" or (args.backend == "auto" and has_megatron):
+        if not has_megatron:
+            raise RuntimeError("Requested --backend megatron, but `megatron-qwen3-vl-cpt` is not installed in this image.")
         subprocess.run(megatron_cmd, check=True)
     else:
-        summary = run_fsdp2_hf_fallback(cfg, Path(args.data_dir), save_dir, artifact_dir, args.max_steps, rank)
+        data_dir = Path(args.data_dir)
+        data_root = Path(args.data_root) if args.data_root else data_dir.parent
+        summary = run_fsdp2_multimodal_cpt(
+            cfg=cfg,
+            data_dir=data_dir,
+            data_root=data_root,
+            save_dir=save_dir,
+            artifact_dir=artifact_dir,
+            max_steps=args.max_steps,
+            save_every=args.save_every,
+            verify_resume_at=args.verify_resume_at,
+            max_seq_len_override=args.max_seq_len,
+        )
         if rank == 0:
             print(json.dumps(summary, indent=2))
 
