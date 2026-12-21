@@ -173,16 +173,36 @@ def render_config_with_env(config_path: Path, env_inject: Dict[str, str]) -> Pat
 def submit_bolt_stage(bolt_bin: str, spec: StageSpec, env_inject: Dict[str, str]) -> str:
     cfg = render_config_with_env(ROOT / spec.config_rel, env_inject)
     if spec.primitive == "task":
-        cmd = [bolt_bin, "task", "submit", "--config", str(cfg), "--tar", str(ROOT), "--max-retries", "4"]
+        cmd = [bolt_bin, "task", "submit", "--config", str(cfg), "--ignore-git", "--tar", ".", "--max-retries", "4", "--json"]
     else:
-        cmd = [bolt_bin, "batch", "submit", "--config", str(cfg), "--tar", str(ROOT)]
+        cmd = [bolt_bin, "batch", "submit", "--config", str(cfg), "--ignore-git", "--tar", ".", "--json"]
 
     log(f"Submitting {spec.stage_id} ({spec.primitive}): {' '.join(cmd)}")
-    proc = subprocess.run(cmd, cwd=str(ROOT), env=bolt_env(), capture_output=True, text=True, check=True)
-    combined = f"{proc.stdout}\n{proc.stderr}"
-    log(f"Submit output for {spec.stage_id}:\n{combined.strip()}")
+    proc = subprocess.run(cmd, cwd=str(ROOT), env=bolt_env(), capture_output=True, text=True)
+    combined = f"{proc.stdout}\n{proc.stderr}".strip()
+    if proc.returncode != 0:
+        log(f"ERROR submitting {spec.stage_id} (rc={proc.returncode}):\n{combined}")
+        raise RuntimeError(f"Bolt submit failed for {spec.stage_id} (rc={proc.returncode}):\n{combined}")
+    log(f"Submit output for {spec.stage_id}:\n{combined}")
 
-    # Parse Bolt task/batch ID (usually printed as `Task ID: <id>` or URL `.../tasks/<id>`)
+    # 1. Try clean JSON parse first (since we pass --json)
+    for line in reversed(proc.stdout.splitlines()):
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                obj = json.loads(line)
+                if obj.get("id"):
+                    return str(obj["id"])
+            except json.JSONDecodeError:
+                pass
+    try:
+        obj = json.loads(proc.stdout)
+        if isinstance(obj, dict) and obj.get("id"):
+            return str(obj["id"])
+    except Exception:
+        pass
+
+    # 2. Fallback regex parse
     m = re.search(r"(?:tasks|jobs|batch)/([a-z0-9]{10,16})", combined) or re.search(
         r"(?:Task|Job|Batch)\s+ID[:\s]+([a-z0-9]{10,16})", combined, re.I
     )
@@ -196,18 +216,25 @@ def submit_bolt_stage(bolt_bin: str, spec: StageSpec, env_inject: Dict[str, str]
 
 def poll_bolt_stage(bolt_bin: str, spec: StageSpec, job_id: str, poll_sec: int = 60) -> str:
     while True:
-        cmd = [bolt_bin, spec.primitive, "show", job_id]
+        cmd = [bolt_bin, spec.primitive, "show", job_id, "--json"]
         proc = subprocess.run(cmd, env=bolt_env(), capture_output=True, text=True)
-        out = f"{proc.stdout}\n{proc.stderr}".upper()
+        state_str = ""
+        try:
+            obj = json.loads(proc.stdout)
+            state_str = str(obj.get("state") or obj.get("status") or "").upper()
+        except Exception:
+            pass
+
+        out = f"{state_str}\n{proc.stdout}\n{proc.stderr}".upper()
         for st in SUCCESS_STATES:
-            if re.search(rf"\b{st}\b", out):
+            if state_str == st or re.search(rf"\b{st}\b", out):
                 log(f"Stage {spec.stage_id} ({job_id}) reached {st}!")
                 return st
         for st in FAIL_STATES:
-            if re.search(rf"\b{st}\b", out):
+            if state_str == st or re.search(rf"\b{st}\b", out):
                 log(f"Stage {spec.stage_id} ({job_id}) ended in {st}!")
                 return st
-        log(f"Polling {spec.stage_id} ({job_id})... still running/queued. Next check in {poll_sec}s.")
+        log(f"Polling {spec.stage_id} ({job_id}) [state={state_str or 'PENDING/RUNNING'}]... next check in {poll_sec}s.")
         time.sleep(poll_sec)
 
 

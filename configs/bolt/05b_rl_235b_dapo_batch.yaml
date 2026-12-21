@@ -21,7 +21,7 @@ roles:
       bash scripts/launch_verl_on_batch.sh configs/rl/verl_dapo_qwen3_vl_235b_a22b.sh
       '
     processes_per_node: 1
-    docker_image: docker.apple.com/bolt/cuda:12.6.1-20260723.1-efa1.48.0-20261103-1
+    docker_image: docker.apple.com/bolt/cuda:12.6.1-20260723.1-efa1.48.0-2026.11.03-1
     ports:
       - MASTER_PORT
     scheduling_options:
