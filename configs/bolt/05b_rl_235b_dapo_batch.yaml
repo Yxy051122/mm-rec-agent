@@ -6,7 +6,7 @@ clusters:
   - kube_v2_us_central_2a
 roles:
   - name: worker
-    setup_command: "bash -lc 'bash scripts/setup_gpu_bolt.sh && pip install -q ray[default] verl sglang'"
+    setup_command: "bash scripts/setup_rl_bolt.sh"
     command: "bash scripts/stages/05b_rl_235b.sh"
     processes_per_node: 1
     docker_image: docker.apple.com/bolt/cuda:12.6.1-20260723.1-efa1.48.0-2026.11.03-1

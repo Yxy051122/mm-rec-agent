@@ -48,6 +48,7 @@ def run_hf_sft(
     output_dir: Path,
     epochs: int = 2,
     lr: float = 1e-5,
+    max_steps: int = 0,
 ) -> Dict[str, Any]:
     import torch
     from transformers import AutoModelForImageTextToText, AutoProcessor
@@ -78,6 +79,9 @@ def run_hf_sft(
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
             ep_loss += float(loss.detach().cpu())
+            step += 1
+            if max_steps and step >= max_steps:
+                break
             step += 1
         avg = round(ep_loss / max(1, len(sft_rows)), 4)
         losses.append(avg)
@@ -113,6 +117,7 @@ def main() -> None:
     parser.add_argument("--model", type=str, default="Qwen/Qwen3-VL-30B-A3B-Instruct")
     parser.add_argument("--output_dir", type=str, required=True)
     parser.add_argument("--epochs", type=int, default=2)
+    parser.add_argument("--max_steps", type=int, default=0)
     parser.add_argument("--lr", type=float, default=1e-5)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()

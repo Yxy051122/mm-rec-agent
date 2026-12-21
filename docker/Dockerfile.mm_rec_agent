@@ -1,0 +1,24 @@
+# Prebuilt GPU/RL image for mm-rec-agent (Qwen3-VL MoE 30B-A3B & 235B-A22B) on Apple Bolt.
+# Layered on official Bolt CUDA+EFA image; NEVER installs nvidia-driver-* or cuda-X-Y.
+# Build & push via:
+#   bash scripts/probe_bolt_images.sh --build
+
+FROM docker.apple.com/bolt/cuda:12.6.1-20260723.1-efa1.48.0-2026.11.03-1
+
+ENV PIP_NO_CACHE_DIR=1 \
+    HF_HUB_ENABLE_HF_TRANSFER=1 \
+    TOKENIZERS_PARALLELISM=false
+
+RUN python3 -m pip install --upgrade pip wheel setuptools uv
+
+# Core PyTorch + Multimodal Transformers + Fast HF Transfer + Data Stack
+RUN uv pip install --system --break-system-packages \
+    torch torchvision \
+    "transformers>=4.51.0" accelerate safetensors qwen-vl-utils \
+    "datasets>=2.20.0" pyarrow pandas Pillow aiohttp tqdm pyyaml \
+    hf_transfer huggingface_hub
+
+# RL + High-Throughput Rollout Stack (verl + Ray + vLLM + SGLang)
+RUN uv pip install --system --break-system-packages \
+    "ray[default]" verl "vllm>=0.8.5" && \
+    (uv pip install --system --break-system-packages "sglang[all]" || echo "sglang optional; vllm rollout ready")

@@ -1,40 +1,99 @@
 #!/usr/bin/env bash
-# Stage 3 Agentic List-wise RL (DAPO) — Fast Ablation Track: Qwen3-VL-30B-A3B
-# Runs on 1~2 nodes x 8xH100 (or 1x GB200 node) with verl + Megatron-Core + SGLang/vLLM.
+# Stage 3 Agentic List-wise RL (qwen3_vl_30b_a3b_dapo)
+# Auto-selects `megatron` vs `fsdp2` and `sglang` vs `vllm` based on installed container stack,
+# wires Spot preemption auto-resume (`BOLT_CHECKPOINT_DIR`), and supports `PIPELINE_PROFILE=smoke|full`.
 
 set -euo pipefail
 
-MODEL_PATH=${MODEL_PATH:-"checkpoints/qwen3_vl_30b_a3b_sft"}
-TRAIN_PARQUET=${TRAIN_PARQUET:-"data/processed/rl_train.parquet"}
-VAL_PARQUET=${VAL_PARQUET:-"data/processed/rl_test.parquet"}
-REWARD_PATH=${REWARD_PATH:-"env/listwise_reward.py"}
-NNODES=${NNODES:-2}
-GPUS_PER_NODE=${GPUS_PER_NODE:-8}
+PROFILE="${PIPELINE_PROFILE:-full}"
+MODEL_PATH="${MODEL_PATH:-Qwen/Qwen3-VL-30B-A3B-Instruct}"
+TRAIN_PARQUET="${TRAIN_PARQUET:-/mnt/data/rl_train.parquet}"
+VAL_PARQUET="${VAL_PARQUET:-/mnt/data/rl_test.parquet}"
+REWARD_PATH="${REWARD_PATH:-env/listwise_reward.py}"
+NNODES="${NNODES:-1}"
+GPUS_PER_NODE="${GPUS_PER_NODE:-8}"
+CKPT_DIR="${BOLT_CHECKPOINT_DIR:-/mnt/checkpoints}/verl_qwen3_vl_30b_a3b_dapo"
+mkdir -p "${CKPT_DIR}"
+
+# Auto-detect Actor Strategy (`megatron` only when Megatron-Core + TransformerEngine exist; else `fsdp2`)
+ACTOR_STRATEGY="${VERL_ACTOR_STRATEGY:-auto}"
+if [[ "${ACTOR_STRATEGY}" == "auto" ]]; then
+  if python3 -c "import megatron.core, transformer_engine" 2>/dev/null; then
+    ACTOR_STRATEGY="megatron"
+  else
+    ACTOR_STRATEGY="fsdp2"
+  fi
+fi
+
+# Auto-detect Rollout Engine (`sglang` if importable else `vllm`)
+ROLLOUT_NAME="${VERL_ROLLOUT_NAME:-auto}"
+if [[ "${ROLLOUT_NAME}" == "auto" ]]; then
+  if python3 -c "import sglang" 2>/dev/null; then
+    ROLLOUT_NAME="sglang"
+  else
+    ROLLOUT_NAME="vllm"
+  fi
+fi
+
+if [[ "${PROFILE}" == "smoke" ]]; then
+  TRAIN_BS=16
+  MINI_BS=8
+  ROLLOUT_N=4
+  MAX_RESP=512
+  SAVE_FREQ=2
+  TEST_FREQ=2
+  TOTAL_EPOCHS=1
+  EXTRA_TRAINER_ARGS=(trainer.total_training_steps=4)
+else
+  TRAIN_BS=128
+  MINI_BS=32
+  ROLLOUT_N=8
+  MAX_RESP=2048
+  SAVE_FREQ=25
+  TEST_FREQ=25
+  TOTAL_EPOCHS=3
+  EXTRA_TRAINER_ARGS=()
+fi
+
+STRATEGY_ARGS=()
+if [[ "${ACTOR_STRATEGY}" == "megatron" ]]; then
+  STRATEGY_ARGS+=(
+    actor_rollout_ref.actor.strategy=megatron
+    actor_rollout_ref.actor.megatron.tensor_model_parallel_size=2
+    actor_rollout_ref.actor.megatron.pipeline_model_parallel_size=1
+    actor_rollout_ref.actor.megatron.expert_model_parallel_size=8
+  )
+else
+  STRATEGY_ARGS+=(
+    actor_rollout_ref.actor.strategy=fsdp2
+    actor_rollout_ref.actor.fsdp_config.param_offload=False
+    actor_rollout_ref.actor.fsdp_config.optimizer_offload=False
+  )
+fi
+
+echo "[verl] exp=qwen3_vl_30b_a3b_dapo profile=${PROFILE} strategy=${ACTOR_STRATEGY} rollout=${ROLLOUT_NAME} nnodes=${NNODES}x${GPUS_PER_NODE} ckpt=${CKPT_DIR}"
 
 python3 -m verl.trainer.main_ppo \
   algorithm.adv_estimator=grpo \
   algorithm.use_kl_in_reward=False \
   data.train_files="${TRAIN_PARQUET}" \
   data.val_files="${VAL_PARQUET}" \
-  data.train_batch_size=128 \
+  data.train_batch_size="${TRAIN_BS}" \
   data.max_prompt_length=6144 \
-  data.max_response_length=2048 \
+  data.max_response_length="${MAX_RESP}" \
   data.filter_overlong_prompts=True \
   actor_rollout_ref.model.path="${MODEL_PATH}" \
-  actor_rollout_ref.actor.strategy=megatron \
-  actor_rollout_ref.actor.megatron.tensor_model_parallel_size=2 \
-  actor_rollout_ref.actor.megatron.pipeline_model_parallel_size=1 \
-  actor_rollout_ref.actor.megatron.expert_model_parallel_size=8 \
+  "${STRATEGY_ARGS[@]}" \
   actor_rollout_ref.actor.optim.lr=1e-6 \
-  actor_rollout_ref.actor.ppo_mini_batch_size=32 \
+  actor_rollout_ref.actor.ppo_mini_batch_size="${MINI_BS}" \
   actor_rollout_ref.actor.loss_agg_mode=token-mean \
   actor_rollout_ref.actor.clip_ratio_low=0.20 \
   actor_rollout_ref.actor.clip_ratio_high=0.28 \
   actor_rollout_ref.actor.use_kl_loss=False \
   actor_rollout_ref.actor.entropy_coeff=0.0 \
-  actor_rollout_ref.rollout.name=sglang \
+  actor_rollout_ref.rollout.name="${ROLLOUT_NAME}" \
   actor_rollout_ref.rollout.tensor_model_parallel_size=4 \
-  actor_rollout_ref.rollout.n=8 \
+  actor_rollout_ref.rollout.n="${ROLLOUT_N}" \
   actor_rollout_ref.rollout.temperature=1.0 \
   actor_rollout_ref.rollout.gpu_memory_utilization=0.75 \
   actor_rollout_ref.rollout.enable_chunked_prefill=True \
@@ -42,8 +101,11 @@ python3 -m verl.trainer.main_ppo \
   custom_reward_function.name=compute_score \
   trainer.project_name=mm_rec_agent_moe \
   trainer.experiment_name=qwen3_vl_30b_a3b_dapo \
+  trainer.default_local_dir="${CKPT_DIR}" \
+  trainer.resume_mode=auto \
   trainer.n_gpus_per_node="${GPUS_PER_NODE}" \
   trainer.nnodes="${NNODES}" \
-  trainer.save_freq=50 \
-  trainer.test_freq=25 \
-  trainer.total_epochs=3
+  trainer.save_freq="${SAVE_FREQ}" \
+  trainer.test_freq="${TEST_FREQ}" \
+  trainer.total_epochs="${TOTAL_EPOCHS}" \
+  "${EXTRA_TRAINER_ARGS[@]}"

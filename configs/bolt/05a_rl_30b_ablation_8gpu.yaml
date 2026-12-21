@@ -1,7 +1,7 @@
 name: "mm-rec-agent-05a-rl-30b-ablation"
 project_id: apple_spot
 priority: 2
-setup_command: "bash -lc 'bash scripts/setup_gpu_bolt.sh && pip install -q ray[default] verl sglang'"
+setup_command: "bash scripts/setup_rl_bolt.sh"
 command: "bash scripts/stages/05a_rl_30b.sh"
 resources:
   task_type: 8gpu

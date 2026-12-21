@@ -108,6 +108,7 @@ def run_gpu_distill(
     min_ndcg: float = 0.85,
     epochs: int = 2,
     lr: float = 1e-5,
+    max_steps: int = 0,
 ) -> Dict[str, Any]:
     import torch
     from transformers import AutoModelForImageTextToText, AutoProcessor
@@ -148,6 +149,8 @@ def run_gpu_distill(
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
+            if max_steps and step >= max_steps:
+                break
             ep_loss += float(loss.detach().cpu())
             step += 1
         avg = round(ep_loss / max(1, len(kept)), 4)
@@ -186,6 +189,7 @@ def main() -> None:
     parser.add_argument("--output_dir", type=str, required=True)
     parser.add_argument("--min_ndcg", type=float, default=0.85)
     parser.add_argument("--epochs", type=int, default=2)
+    parser.add_argument("--max_steps", type=int, default=0)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
