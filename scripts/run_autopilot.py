@@ -204,7 +204,7 @@ def send_alert(title: str, body: str, level: str = "INFO", log_tail: Optional[Li
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
     entry_lines = [f"## [{ts}] [{level}] {title}", "", body]
     if log_tail:
-        entry_lines.extend(["", "```text", *log_tail[-30:], "```"])
+        entry_lines.extend(["", "```text", *log_tail[-80:], "```"])
     entry_lines.append("")
     try:
         with ALERTS_FILE.open("a", encoding="utf-8") as f:
@@ -400,7 +400,7 @@ def query_bolt_state(bolt_bin: str, spec: StageSpec, job_id: str) -> Tuple[Optio
         return None, {}, f"JSON parse error from bolt show: {exc}"
 
 
-def fetch_bolt_log_tail(bolt_bin: str, spec: StageSpec, job_id: str, n_lines: int = 30) -> List[str]:
+def fetch_bolt_log_tail(bolt_bin: str, spec: StageSpec, job_id: str, n_lines: int = 80) -> List[str]:
     cmd = [bolt_bin, spec.primitive, "logs", job_id]
     try:
         proc = subprocess.run(cmd, env=bolt_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=45)
@@ -536,7 +536,7 @@ def run_tick(bolt_bin: str, profile: str, skip_git_push: bool = False) -> int:
                 save_state(profile, state)
                 continue
 
-            tail = fetch_bolt_log_tail(bolt_bin, spec, job_id, n_lines=30)
+            tail = fetch_bolt_log_tail(bolt_bin, spec, job_id, n_lines=80)
             rec["status"] = bolt_state
             rec["failed_at"] = ts_now
             rec["bolt_url"] = url

@@ -69,6 +69,7 @@ def run_gpu_alignment(
     epochs: int = 2,
     lr: float = 1e-5,
     temperature: float = 0.05,
+    data_root: Path | None = None,
 ) -> Dict[str, Any]:
     import torch
     import torch.nn.functional as F
@@ -94,7 +95,7 @@ def run_gpu_alignment(
             batch = triplets[start : start + 16]
             queries = [b["query"] for b in batch]
             imgs = [
-                Image.open(b["pos_image"]).convert("RGB") if b["pos_image"] and Path(b["pos_image"]).exists() else Image.new("RGB", (224, 224))
+                Image.open(rp).convert("RGB") if b["pos_image"] and (rp := resolve_image_path(b["pos_image"], data_root)).exists() else Image.new("RGB", (224, 224))
                 for b in batch
             ]
             inputs = processor(text=queries, images=imgs, padding=True, truncation=True, return_tensors="pt").to(device)
@@ -150,7 +151,7 @@ def main() -> None:
     if args.dry_run:
         res = run_dry_run(triplets, Path(args.output_dir), args.model)
     else:
-        res = run_gpu_alignment(triplets, Path(args.output_dir), args.model, epochs=args.epochs)
+        res = run_gpu_alignment(triplets, Path(args.output_dir), args.model, epochs=args.epochs, data_root=Path(args.train_file).parent)
     print(json.dumps(res, indent=2))
 
 
