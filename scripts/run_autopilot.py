@@ -242,14 +242,23 @@ def send_alert(title: str, body: str, level: str = "INFO", log_tail: Optional[Li
             log(f"[warn] Alert webhook delivery failed: {exc}")
 
 
+def _is_valid_hf_token(tok: str) -> bool:
+    tok = tok.strip()
+    if not tok or not tok.isascii():
+        return False
+    return bool(re.fullmatch(r"hf_[A-Za-z0-9]{16,}", tok))
+
+
 def _resolve_hf_token() -> Optional[str]:
-    tok = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
-    if tok:
-        return tok.strip()
+    for cand in (os.environ.get("HF_TOKEN"), os.environ.get("HUGGING_FACE_HUB_TOKEN")):
+        if cand:
+            if _is_valid_hf_token(cand):
+                return cand.strip()
+            log("[warn] Ignoring invalid/placeholder HF_TOKEN in environment (must match ^hf_[A-Za-z0-9]{16,}$).")
     cache_tok = Path.home() / ".cache/huggingface/token"
     if cache_tok.exists():
         val = cache_tok.read_text(encoding="utf-8").strip()
-        if val:
+        if _is_valid_hf_token(val):
             return val
     return None
 

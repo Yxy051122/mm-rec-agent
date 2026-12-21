@@ -26,9 +26,14 @@ mkdir -p "${PLIST_DIR}"
 # Build optional env dict entries (preserves BOLT_GPU_IMAGE, BOLT_HF_SECRET_NAME, ALERT_WEBHOOK_URL, HF_TOKEN)
 EXTRA_ENV=""
 for VAR in BOLT_GPU_IMAGE BOLT_SECRETS_NAMESPACE ALERT_WEBHOOK_URL HF_TOKEN ENV_WHEELHOUSE_TASK_ID; do
-  if [[ -n "${!VAR:-}" ]]; then
+  VAL="${!VAR:-}"
+  if [[ -n "${VAL}" ]]; then
+    if [[ "${VAR}" == "HF_TOKEN" ]] && [[ ! "${VAL}" =~ ^hf_[A-Za-z0-9]{16,}$ ]]; then
+      echo "[launchd] WARNING: Ignoring invalid/placeholder HF_TOKEN (must be ASCII hf_... >=19 chars)." >&2
+      continue
+    fi
     EXTRA_ENV+="    <key>${VAR}</key>
-    <string>${!VAR}</string>
+    <string>${VAL}</string>
 "
   fi
 done
