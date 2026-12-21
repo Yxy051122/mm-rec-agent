@@ -344,6 +344,15 @@ def main() -> None:
         save_state(state)
 
         if final_status not in SUCCESS_STATES:
+            try:
+                log_cmd = [bolt_bin, spec.primitive, "logs", job_id]
+                lproc = subprocess.run(log_cmd, capture_output=True, text=True, env=bolt_env(), timeout=60)
+                tail_lines = ((lproc.stdout or "") + "\n" + (lproc.stderr or "")).strip().splitlines()[-100:]
+                log(f"--- Last {len(tail_lines)} lines of `{spec.primitive} logs {job_id}` ---")
+                for ln in tail_lines:
+                    log(f"  | {ln}")
+            except Exception as exc:
+                log(f"[warn] Could not fetch failure logs for {job_id}: {exc}")
             raise RuntimeError(f"Stage {spec.stage_id} ({job_id}) failed with status={final_status}. Check `bolt {spec.primitive} logs {job_id}`.")
 
         pull_stage_artifacts(bolt_bin, spec, job_id)
