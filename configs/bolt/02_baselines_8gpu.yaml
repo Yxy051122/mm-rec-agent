@@ -1,23 +1,8 @@
-# Stage 0 (v0.1-baselines): BGE-Reranker, SigLIP-SO400M, Qwen3-VL-30B-A3B & 235B-A22B Zero-Shot
-# Primary pool: kube_v2_us_central_2a (8x H200-141GB = 1,128GB VRAM + 30TB NVMe, 729 free GPUs!)
-
 name: "mm-rec-agent-02-baselines"
 project_id: apple_spot
 priority: 2
-setup_command: bash scripts/setup_bolt.sh
-command: >-
-  bash -lc '
-  mkdir -p /mnt/data &&
-  if [[ -n "${DATA_TASK_ID:-}" ]]; then
-    python3 -c "import apple_bolt as bolt; bolt.copy_artifacts(\"${DATA_TASK_ID}\", src=\"data_v1\", dst=\"/mnt/data\")";
-  else
-    python3 data_pipeline/fetch_and_pack_images.py --mode dry_run --output_dir /mnt/data;
-  fi &&
-  python3 eval/run_retrieval_baselines.py --test_file /mnt/data/rl_test.jsonl --output_dir "${BOLT_ARTIFACT_DIR}/baselines" &&
-  python3 eval/run_vlm_baseline.py --model Qwen/Qwen3-VL-30B-A3B-Instruct --test_file /mnt/data/rl_test.jsonl --tp 4 --output_dir "${BOLT_ARTIFACT_DIR}/baselines" &&
-  python3 eval/run_vlm_baseline.py --model Qwen/Qwen3-VL-235B-A22B-Instruct --test_file /mnt/data/rl_test.jsonl --tp 8 --output_dir "${BOLT_ARTIFACT_DIR}/baselines" &&
-  python3 eval/eval_general.py --model Qwen/Qwen3-VL-30B-A3B-Instruct --stage zero_shot --output_dir "${BOLT_ARTIFACT_DIR}/baselines" --limit 500
-  '
+setup_command: "bash scripts/setup_gpu_bolt.sh"
+command: "bash scripts/stages/02_baselines.sh"
 resources:
   task_type: 8gpu
   disk_gb: 2000

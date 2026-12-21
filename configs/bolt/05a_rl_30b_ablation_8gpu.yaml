@@ -1,27 +1,8 @@
-# Stage 3 Ablation (v0.4-30b-rl-ablation): Turnkey GRPO vs DAPO on 8x H200/B200 (zero custom Docker needed)
-
 name: "mm-rec-agent-05a-rl-30b-ablation"
 project_id: apple_spot
 priority: 2
-setup_command: >-
-  bash -lc 'bash scripts/setup_bolt.sh && pip install -q ray[default] verl sglang'
-command: >-
-  bash -lc '
-  mkdir -p /mnt/data /mnt/sft &&
-  python3 -c "import apple_bolt as bolt; bolt.copy_artifacts(\"${DATA_TASK_ID}\", src=\"data_v1\", dst=\"/mnt/data\")" &&
-  if [[ -n "${SFT_TASK_ID:-}" ]]; then
-    python3 -c "import apple_bolt as bolt; bolt.copy_artifacts(\"${SFT_TASK_ID}\", src=\"sft_30b/sft_ckpt\", dst=\"/mnt/sft/ckpt\")";
-    export MODEL_PATH=/mnt/sft/ckpt;
-  else
-    export MODEL_PATH=Qwen/Qwen3-VL-30B-A3B-Instruct;
-  fi &&
-  export TRAIN_PARQUET=/mnt/data/rl_train.parquet &&
-  export VAL_PARQUET=/mnt/data/rl_test.parquet &&
-  export NNODES=1 &&
-  export GPUS_PER_NODE=8 &&
-  bash configs/rl/verl_grpo_qwen3_vl_30b_a3b.sh &&
-  bash configs/rl/verl_dapo_qwen3_vl_30b_a3b.sh
-  '
+setup_command: "bash -lc 'bash scripts/setup_gpu_bolt.sh && pip install -q ray[default] verl sglang'"
+command: "bash scripts/stages/05a_rl_30b.sh"
 resources:
   task_type: 8gpu
   disk_gb: 2000

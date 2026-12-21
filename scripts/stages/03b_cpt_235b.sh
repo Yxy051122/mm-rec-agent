@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+mkdir -p /mnt/data
+python3 -c "import apple_bolt as bolt; bolt.copy_artifacts('${DATA_TASK_ID}', src='data_v1', dst='/mnt/data')"
+
+python3 training/cpt/launch_megatron_moe.py \
+  --config configs/cpt/qwen3_vl_235b_a22b_cpt.yaml \
+  --data_dir /mnt/data/cpt_mix_60 \
+  --save_dir "${BOLT_CHECKPOINT_DIR}/cpt_235b" \
+  --artifact_dir "${BOLT_ARTIFACT_DIR}/cpt_235b" \
+  --max_steps 500

@@ -1,26 +1,8 @@
-# Stage 0 (CPU): Multi-Res Image Packing + Stage 1 Interleaved CPT Shards (apple_spot 16cpu cap)
-# Verified open CPU pools for apple_spot: kube_v2_us_central_2a (cpu96-gen1), gcp_8 (n2-highmem-32), aws_6 (r6i.8xlarge)
-
 name: "mm-rec-agent-01-data-prep"
 project_id: apple_spot
 priority: 2
-setup_command: bash scripts/setup_bolt.sh
-command: >-
-  bash -lc '
-  python3 data_pipeline/fetch_and_pack_images.py
-    --mode hf_marqo
-    --dataset_name Marqo/marqo-GS-10M
-    --max_train_queries 20000
-    --max_test_queries 2000
-    --output_dir "${BOLT_ARTIFACT_DIR}/data_v1" &&
-  if [[ -f "${BOLT_ARTIFACT_DIR}/data_v1/cpt_interleaved_domain.jsonl" ]]; then
-    python3 data_pipeline/build_cpt_interleaved.py
-      --domain_jsonl "${BOLT_ARTIFACT_DIR}/data_v1/cpt_interleaved_domain.jsonl"
-      --output_dir "${BOLT_ARTIFACT_DIR}/data_v1/cpt_mix_60"
-      --domain_ratio 0.60
-      --format_mode interleaved;
-  fi
-  '
+setup_command: "bash scripts/setup_bolt.sh"
+command: "bash scripts/stages/01_data_prep.sh"
 resources:
   task_type: 16cpu
   docker_image: docker.apple.com/bolt/cuda:12.6.1-20260723.1-efa1.48.0-2026.11.03-1

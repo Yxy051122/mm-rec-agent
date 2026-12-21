@@ -224,6 +224,17 @@ def run_hf_marqo_mode(
     export_jsonl_and_parquet(train_eps, output_dir / "rl_train")
     export_jsonl_and_parquet(test_eps, output_dir / "rl_test")
 
+    cpt_docs = []
+    for ep in train_eps:
+        q_text = ep["prompt"][1]["content"].splitlines()[0].replace("User Query: ", "")
+        for iid, meta in ep["ground_truth"]["item_metadata"].items():
+            cpt_docs.append(format_interleaved_cpt_doc({"item_id": iid, "title": f"Item {iid}", **meta}, queries=[q_text]))
+    cpt_path = output_dir / "cpt_interleaved_domain.jsonl"
+    with cpt_path.open("w", encoding="utf-8") as f:
+        for d in cpt_docs:
+            f.write(json.dumps(d, ensure_ascii=False) + "\n")
+    print(f"[pack] Wrote {len(cpt_docs)} interleaved CPT docs -> {cpt_path.name}")
+
 
 def run_dry_run_mode(output_dir: Path, n_train: int = 24, n_test: int = 12) -> None:
     """Create real JPEG thumbnails/hi-res + packed JSONL/Parquet locally for zero-GPU verification."""

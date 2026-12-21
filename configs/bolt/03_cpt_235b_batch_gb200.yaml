@@ -1,6 +1,3 @@
-# Stage 1 Flagship Alternate: Qwen3-VL-235B-A22B on gcp_8 GB200 NVLink Rack (4gpu x 16 = 64 GB200)
-# Verified live pool: gcp_8 / a4x-highgpu-4g (97 free GB200s, Spot/Burst:Open under apple_spot)
-
 version: 1
 schema: batch
 name: "mm-rec-agent-03b-cpt-235b-gb200"
@@ -12,18 +9,8 @@ dev_flags:
   BLOCK_AFFINITY: preferred
 roles:
   - name: worker
-    setup_command: bash scripts/setup_bolt.sh
-    command: >-
-      bash -lc '
-      mkdir -p /mnt/data &&
-      python3 -c "import apple_bolt as bolt; bolt.copy_artifacts(\"${DATA_TASK_ID}\", src=\"data_v1\", dst=\"/mnt/data\")" &&
-      python3 training/cpt/launch_megatron_moe.py
-        --config configs/cpt/qwen3_vl_235b_a22b_cpt.yaml
-        --data_dir /mnt/data/cpt_mix_60
-        --save_dir "${BOLT_CHECKPOINT_DIR}/cpt_235b"
-        --artifact_dir "${BOLT_ARTIFACT_DIR}/cpt_235b"
-        --max_steps 500
-      '
+    setup_command: "bash scripts/setup_gpu_bolt.sh"
+    command: "bash scripts/stages/03b_cpt_235b.sh"
     processes_per_node: 4
     docker_image: docker.apple.com/bolt/cuda:12.6.1-20260723.1-efa1.48.0-2026.11.03-1
     ports:

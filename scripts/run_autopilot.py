@@ -158,11 +158,11 @@ def save_state(state: Dict[str, Any]) -> None:
 
 
 def render_config_with_env(config_path: Path, env_inject: Dict[str, str]) -> Path:
-    """Inject upstream DATA_TASK_ID / SFT_TASK_ID cleanly into a temporary Bolt YAML."""
+    """Inject upstream DATA_TASK_ID / SFT_TASK_ID cleanly into single-line stage command."""
     raw = config_path.read_text(encoding="utf-8")
-    exports = " ".join(f'{k}="{v}"' for k, v in env_inject.items() if v)
-    if exports:
-        raw = raw.replace("bash -lc '", f"bash -lc 'export {exports} && ", 1)
+    kv_prefix = " ".join(f"{k}={v}" for k, v in env_inject.items() if v)
+    if kv_prefix:
+        raw = raw.replace('command: "bash scripts/stages/', f'command: "{kv_prefix} bash scripts/stages/', 1)
     tmp_dir = Path(tempfile.gettempdir()) / "mm_rec_agent_bolt_cfgs"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     rendered = tmp_dir / config_path.name
