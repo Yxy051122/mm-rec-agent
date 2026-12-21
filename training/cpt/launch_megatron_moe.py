@@ -77,11 +77,12 @@ def get_bolt_rank_info() -> Tuple[int, int, int]:
         if workers:
             return int(batch.role_rank()), int(batch.local_rank()), len(workers)
     except Exception:
-        return (
-            int(os.environ.get("RANK", "0")),
-            int(os.environ.get("LOCAL_RANK", "0")),
-            int(os.environ.get("WORLD_SIZE", "1")),
-        )
+        pass
+    return (
+        int(os.environ.get("RANK", "0")),
+        int(os.environ.get("LOCAL_RANK", "0")),
+        int(os.environ.get("WORLD_SIZE", "1")),
+    )
 
 
 def init_distributed() -> Tuple[int, int, int, Any]:
