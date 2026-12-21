@@ -25,6 +25,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -170,6 +171,21 @@ def render_config_with_env(config_path: Path, env_inject: Dict[str, str]) -> Pat
     return rendered
 
 
+def harden_daemon_stdio() -> None:
+    """Keep background autopilot & child `bolt` processes immune to Terminal close (SIGHUP / EBADF on fd 0)."""
+    try:
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    except Exception:
+        pass
+    try:
+        devnull_fd = os.open(os.devnull, os.O_RDONLY)
+        os.dup2(devnull_fd, 0)
+        if devnull_fd > 2:
+            os.close(devnull_fd)
+    except Exception:
+        pass
+
+
 def submit_bolt_stage(bolt_bin: str, spec: StageSpec, env_inject: Dict[str, str]) -> str:
     cfg = render_config_with_env(ROOT / spec.config_rel, env_inject)
     if spec.primitive == "task":
@@ -178,7 +194,7 @@ def submit_bolt_stage(bolt_bin: str, spec: StageSpec, env_inject: Dict[str, str]
         cmd = [bolt_bin, "batch", "submit", "--config", str(cfg), "--ignore-git", "--tar", ".", "--json"]
 
     log(f"Submitting {spec.stage_id} ({spec.primitive}): {' '.join(cmd)}")
-    proc = subprocess.run(cmd, cwd=str(ROOT), env=bolt_env(), capture_output=True, text=True)
+    proc = subprocess.run(cmd, cwd=str(ROOT), env=bolt_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True)
     combined = f"{proc.stdout}\n{proc.stderr}".strip()
     if proc.returncode != 0:
         log(f"ERROR submitting {spec.stage_id} (rc={proc.returncode}):\n{combined}")
@@ -215,9 +231,20 @@ def submit_bolt_stage(bolt_bin: str, spec: StageSpec, env_inject: Dict[str, str]
 
 
 def poll_bolt_stage(bolt_bin: str, spec: StageSpec, job_id: str, poll_sec: int = 60) -> str:
+    consecutive_cli_errors = 0
     while True:
         cmd = [bolt_bin, spec.primitive, "show", job_id, "--json"]
-        proc = subprocess.run(cmd, env=bolt_env(), capture_output=True, text=True)
+        proc = subprocess.run(cmd, env=bolt_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        if proc.returncode != 0:
+            consecutive_cli_errors += 1
+            err_snip = (proc.stderr or proc.stdout or "").strip().splitlines()[-3:]
+            log(f"[warn] Transient bolt CLI error #{consecutive_cli_errors} polling {job_id} (rc={proc.returncode}): {' | '.join(err_snip)}")
+            if consecutive_cli_errors >= 30:
+                raise RuntimeError(f"Bolt CLI failed 30 consecutive times polling {job_id}: {err_snip}")
+            time.sleep(poll_sec)
+            continue
+
+        consecutive_cli_errors = 0
         state_str = ""
         try:
             obj = json.loads(proc.stdout)
@@ -225,15 +252,24 @@ def poll_bolt_stage(bolt_bin: str, spec: StageSpec, job_id: str, poll_sec: int =
         except Exception:
             pass
 
-        out = f"{state_str}\n{proc.stdout}\n{proc.stderr}".upper()
-        for st in SUCCESS_STATES:
-            if state_str == st or re.search(rf"\b{st}\b", out):
-                log(f"Stage {spec.stage_id} ({job_id}) reached {st}!")
-                return st
-        for st in FAIL_STATES:
-            if state_str == st or re.search(rf"\b{st}\b", out):
-                log(f"Stage {spec.stage_id} ({job_id}) ended in {st}!")
-                return st
+        if state_str:
+            if state_str in SUCCESS_STATES:
+                log(f"Stage {spec.stage_id} ({job_id}) reached {state_str}!")
+                return state_str
+            if state_str in FAIL_STATES:
+                log(f"Stage {spec.stage_id} ({job_id}) ended in {state_str}!")
+                return state_str
+        else:
+            out = proc.stdout.upper()
+            for st in SUCCESS_STATES:
+                if re.search(rf"\b{st}\b", out):
+                    log(f"Stage {spec.stage_id} ({job_id}) reached {st}!")
+                    return st
+            for st in FAIL_STATES:
+                if re.search(rf"\b{st}\b", out):
+                    log(f"Stage {spec.stage_id} ({job_id}) ended in {st}!")
+                    return st
+
         log(f"Polling {spec.stage_id} ({job_id}) [state={state_str or 'PENDING/RUNNING'}]... next check in {poll_sec}s.")
         time.sleep(poll_sec)
 
@@ -245,7 +281,7 @@ def pull_stage_artifacts(bolt_bin: str, spec: StageSpec, job_id: str) -> None:
     dest.mkdir(parents=True, exist_ok=True)
     cmd = [bolt_bin, spec.primitive, "copy_artifacts", job_id, "--src", spec.artifact_subdir, "--dest", str(dest)]
     log(f"Copying compact artifacts for {spec.stage_id}: {' '.join(cmd)}")
-    subprocess.run(cmd, env=bolt_env(), check=False)
+    subprocess.run(cmd, env=bolt_env(), stdin=subprocess.DEVNULL, check=False)
 
 
 def git_commit_and_push(commit_msg: str, tag: Optional[str] = None) -> None:
@@ -312,6 +348,7 @@ def main() -> None:
         run_dry_run_autopilot()
         return
 
+    harden_daemon_stdio()
     bolt_bin = resolve_bolt_bin()
     state = load_state()
     log(f"Autopilot started using bolt={bolt_bin} | repo={ROOT}")
@@ -346,7 +383,7 @@ def main() -> None:
         if final_status not in SUCCESS_STATES:
             try:
                 log_cmd = [bolt_bin, spec.primitive, "logs", job_id]
-                lproc = subprocess.run(log_cmd, capture_output=True, text=True, env=bolt_env(), timeout=60)
+                lproc = subprocess.run(log_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, env=bolt_env(), timeout=60)
                 tail_lines = ((lproc.stdout or "") + "\n" + (lproc.stderr or "")).strip().splitlines()[-100:]
                 log(f"--- Last {len(tail_lines)} lines of `{spec.primitive} logs {job_id}` ---")
                 for ln in tail_lines:
