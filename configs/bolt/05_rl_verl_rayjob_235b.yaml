@@ -1,12 +1,10 @@
-# Step 5: Stage 3 Agentic RL (DAPO) — Flagship Track on KubeRay (Qwen3-VL-235B-A22B)
-# Submit: bolt rayjob submit --config configs/bolt/05_rl_verl_rayjob_235b.yaml --tar .
-
+# Alternate KubeRay RayJob for Stage 3 235B-A22B (requires custom image with ray[default] + verl + sglang preinstalled)
 version: 1
 schema: ray-job
 name: "mm-rec-agent-verl-235b-dapo"
-project_id: <your_project_id>
+project_id: apple_spot
 clusters:
-  - aws_5                         # Or gcp_8 (switch gpu-worker to 4gpu x 16 instances)
+  - aws_10
 spec:
   entrypoint: bash configs/rl/verl_dapo_qwen3_vl_235b_a22b.sh
   active_deadline_seconds: 172800
@@ -33,9 +31,9 @@ roles:
     docker_image: <your_verl_sglang_ray_image>
     scheduling_options:
       priority: 2
-      instance_type: ["p5e.48xlarge", "p5.48xlarge"]
+      instance_type: ["p6-b200.48xlarge"]
     resources:
       instance_size: 8gpu
-      instances: 8                # 64 GPUs total for 235B-A22B Actor (TP4/PP2/EP8) + SGLang TP8 Rollout
+      instances: 8
       rdma: true
       disk_gb: 4000

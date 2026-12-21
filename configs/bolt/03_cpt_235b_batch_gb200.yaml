@@ -1,25 +1,30 @@
-# Step 3: Stage 1 Domain CPT — Qwen3-VL-235B-A22B on GB200 NVLink Rack (gcp_8: 4 GPUs/node x 16 nodes = 64 GPUs)
-# Note: gcp_8 a4x-highgpu-4g has 4x 186GB GB200 per node, 18 nodes (72 GPUs) per NVLink rack!
-# Submit: bolt batch submit --config configs/bolt/03_cpt_235b_batch_gb200.yaml --tar .
+# Stage 1 Flagship Alternate: Qwen3-VL-235B-A22B on gcp_8 GB200 NVLink Rack (4gpu x 16 = 64 GB200)
+# Verified live pool: gcp_8 / a4x-highgpu-4g (97 free GB200s, Spot/Burst:Open under apple_spot)
 
 version: 1
 schema: batch
-name: "mm-rec-agent-cpt-235b-gb200"
-project_id: <your_project_id>     # Fill from `bolt_helper.py quotas` (or apple_spot)
+name: "mm-rec-agent-03b-cpt-235b-gb200"
+project_id: apple_spot
 clusters:
-  - gcp_8                         # Or switch to aws_5 (p5e.48xlarge, 8gpu x 8 nodes) / aws_9 (p6-b200.48xlarge)
+  - gcp_8
 dev_flags:
-  RACK_AFFINITY: preferred        # Keeps EP=16 All-to-All inside a single 72-GPU GB200 NVLink rack
+  RACK_AFFINITY: preferred
   BLOCK_AFFINITY: preferred
 roles:
   - name: worker
     setup_command: bash scripts/setup_bolt.sh
     command: >-
-      python3 -m training.cpt.launch_megatron_moe
-      --config configs/cpt/qwen3_vl_235b_a22b_cpt.yaml
-      --save_dir "${BOLT_CHECKPOINT_DIR}/cpt_235b"
-      --artifact_dir "${BOLT_ARTIFACT_DIR}/cpt_235b"
-    processes_per_node: 4         # 4 GPUs/node on gcp_8 GB200 (use 8 for aws_5/aws_9/kube_v2)
+      bash -lc '
+      mkdir -p /mnt/data &&
+      python3 -c "import apple_bolt as bolt; bolt.copy_artifacts(\"${DATA_TASK_ID}\", src=\"data_v1\", dst=\"/mnt/data\")" &&
+      python3 training/cpt/launch_megatron_moe.py
+        --config configs/cpt/qwen3_vl_235b_a22b_cpt.yaml
+        --data_dir /mnt/data/cpt_mix_60
+        --save_dir "${BOLT_CHECKPOINT_DIR}/cpt_235b"
+        --artifact_dir "${BOLT_ARTIFACT_DIR}/cpt_235b"
+        --max_steps 500
+      '
+    processes_per_node: 4
     docker_image: docker.apple.com/bolt/cuda:12.6.1-20260723.1-efa1.48.0-20261103-1
     ports:
       - MASTER_PORT
@@ -28,7 +33,7 @@ roles:
       instance_type: ["a4x-highgpu-4g"]
     resources:
       instance_size: 4gpu
-      instances: 16               # 64 x 186GB GB200 inside one 18-node NVLink rack
+      instances: 16
       rdma: true
       disk_gb: 2000
 spec:

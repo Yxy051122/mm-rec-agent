@@ -1,0 +1,39 @@
+# Stage 1 Flagship (v0.2-moe-cpt): Qwen3-VL-235B-A22B on kube_v2_us_central_2a (8x8 = 64 H200-141GB)
+# Fits cleanly inside apple_spot's 80-GPU cap on kube_v2_us_central_2a (729 free H200s, 30.4% used, 30TB NVMe/node).
+
+version: 1
+schema: batch
+name: "mm-rec-agent-03b-cpt-235b-h200"
+project_id: apple_spot
+clusters:
+  - kube_v2_us_central_2a
+roles:
+  - name: worker
+    setup_command: bash scripts/setup_bolt.sh
+    command: >-
+      bash -lc '
+      mkdir -p /mnt/data &&
+      python3 -c "import apple_bolt as bolt; bolt.copy_artifacts(\"${DATA_TASK_ID}\", src=\"data_v1\", dst=\"/mnt/data\")" &&
+      python3 training/cpt/launch_megatron_moe.py
+        --config configs/cpt/qwen3_vl_235b_a22b_cpt.yaml
+        --data_dir /mnt/data/cpt_mix_60
+        --save_dir "${BOLT_CHECKPOINT_DIR}/cpt_235b"
+        --artifact_dir "${BOLT_ARTIFACT_DIR}/cpt_235b"
+        --max_steps 500
+      '
+    processes_per_node: 8
+    docker_image: docker.apple.com/bolt/cuda:12.6.1-20260723.1-efa1.48.0-20261103-1
+    ports:
+      - MASTER_PORT
+    scheduling_options:
+      priority: 2
+      instance_type: ["h200-gen1"]
+    resources:
+      instance_size: 8gpu
+      instances: 8
+      rdma: true
+      disk_gb: 4000
+spec:
+  timeout: "5d"
+  max_retries: 8
+  max_stalled_retries: 2

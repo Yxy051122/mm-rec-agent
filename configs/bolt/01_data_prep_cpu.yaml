@@ -1,20 +1,29 @@
-# Step 1: Pure-CPU Data Prep & Multi-Res Image Packing (avoids 24h Low-GPU-Util Reaper)
-# Submit: bolt task submit --config configs/bolt/01_data_prep_cpu.yaml --tar . --max-retries 3
+# Stage 0 (CPU): Multi-Res Image Packing + Stage 1 Interleaved CPT Shards (apple_spot 16cpu cap)
+# Verified open CPU pools for apple_spot: kube_v2_us_central_2a (cpu96-gen1), gcp_8 (n2-highmem-32), aws_6 (r6i.8xlarge)
 
-name: "mm-rec-agent-data-prep"
-project_id: apple_spot            # Replace with your team project_id for >16 CPU quota
-priority: 3
+name: "mm-rec-agent-01-data-prep"
+project_id: apple_spot
+priority: 2
 setup_command: bash scripts/setup_bolt.sh
 command: >-
+  bash -lc '
   python3 data_pipeline/fetch_and_pack_images.py
-  --mode hf_marqo
-  --dataset_name Marqo/marqo-GS-10M
-  --max_train_queries 20000
-  --max_test_queries 2000
-  --output_dir "${BOLT_ARTIFACT_DIR}/data_v1"
+    --mode hf_marqo
+    --dataset_name Marqo/marqo-GS-10M
+    --max_train_queries 20000
+    --max_test_queries 2000
+    --output_dir "${BOLT_ARTIFACT_DIR}/data_v1" &&
+  if [[ -f "${BOLT_ARTIFACT_DIR}/data_v1/cpt_interleaved_domain.jsonl" ]]; then
+    python3 data_pipeline/build_cpt_interleaved.py
+      --domain_jsonl "${BOLT_ARTIFACT_DIR}/data_v1/cpt_interleaved_domain.jsonl"
+      --output_dir "${BOLT_ARTIFACT_DIR}/data_v1/cpt_mix_60"
+      --domain_ratio 0.60
+      --format_mode interleaved;
+  fi
+  '
 resources:
-  task_type: 16cpu                # Raise to 32cpu/64cpu when using a team project_id
+  task_type: 16cpu
   disk_gb: 500
   docker_image: docker.apple.com/bolt/cuda:12.6.1-20260723.1-efa1.48.0-20261103-1
-  cluster: ["aws_7", "aws_8", "gcp_3", "kube_v2_us_central_2a"]
+  cluster: ["kube_v2_us_central_2a", "gcp_8", "aws_6"]
   timeout: 12h

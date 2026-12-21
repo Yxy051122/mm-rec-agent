@@ -12,3 +12,6 @@ logs/
 *.pt
 *.safetensors
 .DS_Store
+.autopilot_state.json
+autopilot.log
+results/

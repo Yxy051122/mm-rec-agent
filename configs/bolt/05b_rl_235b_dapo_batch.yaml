@@ -1,0 +1,38 @@
+# Stage 3 Flagship (v0.5-235b-rl): Qwen3-VL-235B-A22B Multi-Node DAPO on 8x8 = 64 H200 (kube_v2_us_central_2a)
+# Bootstraps Ray + verl + SGLang across Bolt Batch nodes via `scripts/launch_verl_on_batch.sh` (no custom Docker required).
+
+version: 1
+schema: batch
+name: "mm-rec-agent-05b-rl-235b-dapo"
+project_id: apple_spot
+clusters:
+  - kube_v2_us_central_2a
+roles:
+  - name: worker
+    setup_command: >-
+      bash -lc 'bash scripts/setup_bolt.sh && pip install -q ray[default] verl sglang'
+    command: >-
+      bash -lc '
+      mkdir -p /mnt/data &&
+      python3 -c "import apple_bolt as bolt; bolt.copy_artifacts(\"${DATA_TASK_ID}\", src=\"data_v1\", dst=\"/mnt/data\")" &&
+      export MODEL_PATH="${MODEL_PATH:-Qwen/Qwen3-VL-235B-A22B-Instruct}" &&
+      export TRAIN_PARQUET=/mnt/data/rl_train.parquet &&
+      export VAL_PARQUET=/mnt/data/rl_test.parquet &&
+      bash scripts/launch_verl_on_batch.sh configs/rl/verl_dapo_qwen3_vl_235b_a22b.sh
+      '
+    processes_per_node: 1
+    docker_image: docker.apple.com/bolt/cuda:12.6.1-20260723.1-efa1.48.0-20261103-1
+    ports:
+      - MASTER_PORT
+    scheduling_options:
+      priority: 2
+      instance_type: ["h200-gen1"]
+    resources:
+      instance_size: 8gpu
+      instances: 8
+      rdma: true
+      disk_gb: 4000
+spec:
+  timeout: "5d"
+  max_retries: 6
+  max_stalled_retries: 2

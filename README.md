@@ -125,3 +125,19 @@ bolt batch submit --config configs/bolt/03_cpt_235b_batch_gb200.yaml --tar .
 bolt rayjob submit --config configs/bolt/04_rl_verl_rayjob_30b.yaml --tar .
 bolt rayjob submit --config configs/bolt/05_rl_verl_rayjob_235b.yaml --tar .
 ```
+
+---
+
+## 7. Zero-Touch Autonomous Execution (`scripts/run_autopilot.py`)
+
+All Bolt configs in `configs/bolt/` are tuned to your live `apple_spot` capacity pools:
+- **CPU Prep**: `16cpu` on `kube_v2_us_central_2a` / `gcp_8` / `aws_6`
+- **8-GPU Fast Runs (Baselines, 30B CPT, Stage 2, 30B RL, Distill)**: `kube_v2_us_central_2a` (`8x H200-141GB`, 729 free GPUs, 30TB NVMe) with `aws_10` (`B200`) & `gcp_5` (`H100`) fallbacks
+- **64-GPU Flagship MoE Runs (235B-A22B CPT & DAPO RL)**: `kube_v2_us_central_2a` (`8gpu x 8 = 64 H200`, inside 80-GPU `apple_spot` cap) or `gcp_8` (`4gpu x 16 = 64 GB200` NVLink rack)
+
+Launch the entire 6-stage pipeline once in background (auto-submits, polls, retries, pulls JSON metrics, renders SVG charts, updates README, tags & pushes `v0.1-baselines` → `v1.0-release`):
+
+```bash
+nohup /Users/xiaoyayi/dev/bolt-cli/venv-new/bin/python3 scripts/run_autopilot.py > autopilot.log 2>&1 &
+tail -f autopilot.log
+```

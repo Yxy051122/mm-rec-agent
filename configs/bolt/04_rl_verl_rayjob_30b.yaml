@@ -1,14 +1,10 @@
-# Step 4: Stage 3 Agentic RL (DAPO/GRPO) — Fast Ablation Track on KubeRay (Qwen3-VL-30B-A3B)
-# Ephemeral RayJob: auto-tears down cluster on exit (zero idle GPU burn).
-# IMPORTANT: Replace docker_image with an image that has `ray[default]`, `verl`, `sglang`, `megatron-core` preinstalled.
-# Submit: bolt rayjob submit --config configs/bolt/04_rl_verl_rayjob_30b.yaml --tar .
-
+# Alternate KubeRay RayJob for Stage 3 (requires custom image with ray[default] + verl + sglang preinstalled)
 version: 1
 schema: ray-job
 name: "mm-rec-agent-verl-30b-dapo"
-project_id: <your_project_id>
+project_id: apple_spot
 clusters:
-  - aws_5
+  - aws_10
 spec:
   entrypoint: bash configs/rl/verl_dapo_qwen3_vl_30b_a3b.sh
   active_deadline_seconds: 86400
@@ -30,12 +26,12 @@ roles:
       instances: 1
     spec:
       ray_start_params:
-        num-cpus: "0"             # Must be string! Keeps heavy Ray actors off head GCS/Dashboard
+        num-cpus: "0"
   - name: gpu-worker
     docker_image: <your_verl_sglang_ray_image>
     scheduling_options:
       priority: 2
-      instance_type: ["p5e.48xlarge", "p5.48xlarge"]
+      instance_type: ["p6-b200.48xlarge"]
     resources:
       instance_size: 8gpu
       instances: 2
