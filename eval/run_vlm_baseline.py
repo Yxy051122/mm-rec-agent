@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from data_pipeline.path_utils import resolve_image_path  # noqa: E402
 from eval.eval_rerank import evaluate_predictions  # noqa: E402
 
 
@@ -30,7 +31,7 @@ def _encode_image_b64(path: str) -> str:
     return "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii")
 
 
-def build_multimodal_messages(row: Dict[str, Any]) -> List[Dict[str, Any]]:
+def build_multimodal_messages(row: Dict[str, Any], data_root: Path | None = None) -> List[Dict[str, Any]]:
     """Build OpenAI/vLLM multi-image message payload replacing `<image>` placeholders."""
     sys_msg = row["prompt"][0]["content"]
     user_text = row["prompt"][1]["content"]
@@ -41,8 +42,10 @@ def build_multimodal_messages(row: Dict[str, Any]) -> List[Dict[str, Any]]:
     for idx, text_chunk in enumerate(parts):
         if text_chunk:
             content.append({"type": "text", "text": text_chunk})
-        if idx < len(images) and Path(images[idx]).exists():
-            content.append({"type": "image_url", "image_url": {"url": _encode_image_b64(images[idx])}})
+        if idx < len(images):
+            img_p = resolve_image_path(images[idx], data_root)
+            if img_p.exists():
+                content.append({"type": "image_url", "image_url": {"url": _encode_image_b64(str(img_p))}})
 
     return [
         {"role": "system", "content": sys_msg},
@@ -56,6 +59,7 @@ def run_vllm_offline(
     tp: int = 4,
     max_model_len: int = 16384,
     max_tokens: int = 1024,
+    data_root: Path | None = None,
 ) -> Tuple[Dict[str, Dict[str, Any]], float]:
     from PIL import Image
     from vllm import LLM, SamplingParams
@@ -72,7 +76,7 @@ def run_vllm_offline(
 
     prompts = []
     for row in test_rows:
-        imgs = [Image.open(p).convert("RGB") for p in row.get("images", []) if Path(p).exists()]
+        imgs = [Image.open(rp).convert("RGB") for rp in (resolve_image_path(p, data_root) for p in row.get("images", [])) if rp.exists()]
         text_prompt = (
             f"<|im_start|>system\n{row['prompt'][0]['content']}<|im_end|>\n"
             f"<|im_start|>user\n{row['prompt'][1]['content'].replace('<image>', '<|vision_start|><|image_pad|><|vision_end|>')}<|im_end|>\n"

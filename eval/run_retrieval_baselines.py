@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from data_pipeline.path_utils import resolve_image_path  # noqa: E402
 from eval.eval_rerank import evaluate_predictions  # noqa: E402
 
 
@@ -116,7 +117,7 @@ def run_siglip_dual_encoder(
             query, _ = _extract_query_and_titles(row)
             cids = row["ground_truth"]["candidate_ids"]
             meta = row["ground_truth"]["item_metadata"]
-            imgs = [Image.open(meta[cid]["thumb_path"]).convert("RGB") for cid in cids]
+            imgs = [Image.open(resolve_image_path(meta[cid]["thumb_path"], data_root)).convert("RGB") for cid in cids]
             inputs = processor(text=[query], images=imgs, padding="max_length", return_tensors="pt").to(device)
             outputs = model(**inputs)
             logits = outputs.logits_per_text[0].float().cpu().tolist()

@@ -12,6 +12,11 @@ import json
 import math
 import os
 from pathlib import Path
+import sys
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from data_pipeline.path_utils import resolve_image_path
 from typing import Any, Dict, List
 
 

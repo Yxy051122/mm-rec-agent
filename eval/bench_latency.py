@@ -12,6 +12,11 @@ import argparse
 import json
 import time
 from pathlib import Path
+import sys
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from data_pipeline.path_utils import resolve_image_path
 from typing import Any, Dict, List
 
 
@@ -44,7 +49,7 @@ def bench_vllm(model_path: str, test_rows: List[Dict[str, Any]], tp: int, quanti
     latencies_ms: List[float] = []
     t_total_start = time.perf_counter()
     for row in test_rows[:limit]:
-        imgs = [Image.open(p).convert("RGB") for p in row.get("images", []) if Path(p).exists()]
+        imgs = [Image.open(rp).convert("RGB") for rp in (resolve_image_path(p, test_file.parent) for p in row.get("images", [])) if rp.exists()]
         text_prompt = (
             f"<|im_start|>system\n{row['prompt'][0]['content']}<|im_end|>\n"
             f"<|im_start|>user\n{row['prompt'][1]['content'].replace('<image>', '<|vision_start|><|image_pad|><|vision_end|>')}<|im_end|>\n"
