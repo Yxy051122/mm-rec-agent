@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # Stage 1: Real Multimodal E-Commerce Data Prep (Marqo/marqo-GS-10M) + Fail-Fast Validation.
 # STRICT POLICY: Never silently fall back to synthetic `--mode dry_run` data!
+# Uses /mnt/work local NVMe scratch + packs images into a single images.tar so Bolt Sidecar
+# uploads ~12 files instead of 35,000-500,000 tiny JPEGs (10s upload instead of 70+ min!).
 
 set -euo pipefail
 
 PROFILE="${PIPELINE_PROFILE:-full}"
+WORK_DIR="/mnt/work/data_v1"
 OUT_DIR="${BOLT_ARTIFACT_DIR}/data_v1"
-mkdir -p "${OUT_DIR}"
+rm -rf "${WORK_DIR}"
+mkdir -p "${WORK_DIR}" "${OUT_DIR}"
 
 if [[ "${PROFILE}" == "smoke" ]]; then
   MAX_TRAIN="${MAX_TRAIN_QUERIES:-300}"
@@ -22,12 +26,36 @@ else
   MIN_CPT="${MIN_CPT_DOCS:-40000}"
 fi
 
-echo "[01_data_prep] profile=${PROFILE} max_train=${MAX_TRAIN} max_test=${MAX_TEST} out=${OUT_DIR}"
+echo "[01_data_prep] profile=${PROFILE} max_train=${MAX_TRAIN} max_test=${MAX_TEST} work=${WORK_DIR} out=${OUT_DIR}"
 
-python3 data_pipeline/fetch_and_pack_images.py   --mode hf_marqo   --dataset_name "${HF_DATASET_NAME:-Marqo/marqo-GS-10M}"   --max_train_queries "${MAX_TRAIN}"   --max_test_queries "${MAX_TEST}"   --parquet_image_root "/mnt/data"   --output_dir "${OUT_DIR}"
+python3 data_pipeline/fetch_and_pack_images.py \
+  --mode hf_marqo \
+  --dataset_name "${HF_DATASET_NAME:-Marqo/marqo-GS-10M}" \
+  --max_train_queries "${MAX_TRAIN}" \
+  --max_test_queries "${MAX_TEST}" \
+  --parquet_image_root "/mnt/data" \
+  --output_dir "${WORK_DIR}"
 
-python3 data_pipeline/build_cpt_interleaved.py   --domain_jsonl "${OUT_DIR}/cpt_interleaved_domain.jsonl"   --output_dir "${OUT_DIR}/cpt_mix_60"   --domain_ratio 0.60   --format_mode interleaved
+python3 data_pipeline/build_cpt_interleaved.py \
+  --domain_jsonl "${WORK_DIR}/cpt_interleaved_domain.jsonl" \
+  --output_dir "${WORK_DIR}/cpt_mix_60" \
+  --domain_ratio 0.60 \
+  --format_mode interleaved
 
-python3 data_pipeline/validate_dataset.py   --data_dir "${OUT_DIR}"   --min_train_queries "${MIN_TRAIN}"   --min_test_queries "${MIN_TEST}"   --min_cpt_docs "${MIN_CPT}"
+python3 data_pipeline/validate_dataset.py \
+  --data_dir "${WORK_DIR}" \
+  --min_train_queries "${MIN_TRAIN}" \
+  --min_test_queries "${MIN_TEST}" \
+  --min_cpt_docs "${MIN_CPT}"
 
-echo "[01_data_prep] Real dataset built and strictly validated -> ${OUT_DIR}/dataset_validation_report.json"
+echo "[01_data_prep] Packing images/ -> ${OUT_DIR}/images.tar for fast Blobby sync..."
+tar -cf "${OUT_DIR}/images.tar" -C "${WORK_DIR}" images
+cp -r "${WORK_DIR}/cpt_mix_60" "${OUT_DIR}/cpt_mix_60"
+for f in rl_train.jsonl rl_train.parquet rl_test.jsonl rl_test.parquet cpt_interleaved_domain.jsonl dataset_validation_report.json; do
+  if [[ -f "${WORK_DIR}/${f}" ]]; then
+    cp "${WORK_DIR}/${f}" "${OUT_DIR}/${f}"
+  fi
+done
+ls -lh "${OUT_DIR}"
+
+echo "[01_data_prep] Real dataset built, validated & tar-packed -> ${OUT_DIR}/dataset_validation_report.json"

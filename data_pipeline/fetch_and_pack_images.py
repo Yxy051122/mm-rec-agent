@@ -466,6 +466,27 @@ def run_hf_marqo_mode(
             f"(dataset={dataset_name}, splits={sel_train}/{sel_test})"
         )
 
+    # Prune unreferenced JPEGs from discarded scanned queries (5x smaller archive & faster staging)
+    kept_rel_paths = set()
+    for ep in train_eps + test_eps:
+        for p in ep.get("images", []):
+            if p:
+                kept_rel_paths.add(str(p))
+        for meta in ep.get("ground_truth", {}).get("item_metadata", {}).values():
+            for key in ("thumb_path", "hires_path"):
+                if meta.get(key):
+                    kept_rel_paths.add(str(meta[key]))
+    pruned = 0
+    for img_dir in (thumbs_dir, hires_dir):
+        if img_dir.exists():
+            for jf in img_dir.glob("*.jpg"):
+                rel = str(jf.relative_to(output_dir))
+                if rel not in kept_rel_paths:
+                    jf.unlink(missing_ok=True)
+                    pruned += 1
+    if pruned:
+        print(f"[hf_marqo] Pruned {pruned} unreferenced JPEGs; kept {len(kept_rel_paths)} referenced images.")
+
     export_jsonl_and_parquet(train_eps, output_dir / "rl_train", parquet_image_root=parquet_image_root)
     export_jsonl_and_parquet(test_eps, output_dir / "rl_test", parquet_image_root=parquet_image_root)
 
