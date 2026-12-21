@@ -1,26 +1,29 @@
-#!/usr/bin/env python3
-"""Zero-Touch Autonomous Apple Bolt Pipeline Orchestrator for MM-Rec-Agent.
+"""Truly Unattended Stateless Idempotent Apple Bolt Pipeline Orchestrator (`mm-rec-agent`).
 
-Executes the entire Qwen3-VL MoE (30B-A3B & 235B-A22B) project end-to-end on Apple Bolt
-(`apple_spot`) without manual intervention, automatically:
-  1. Strips local proxies for *.apple.com (`NO_PROXY=".apple.com,apple.com"`)
-  2. Submits each Bolt `task` / `batch` stage with upstream artifact IDs injected
-  3. Polls until terminal status (respecting Bolt retries & preemption resilience)
-  4. Copies compact JSON metrics from `BOLT_ARTIFACT_DIR` via `bolt task/batch copy_artifacts`
-  5. Regenerates vector charts (`assets/*.svg`) & updates `README.md` live table
-  6. Commits, tags (`v0.1-baselines` .. `v1.0-release`), and pushes to GitHub after each stage.
-
-Usage (launch once in background on MacBook after `sudo pmset -a disablesleep 1`):
-  nohup /Users/xiaoyayi/dev/bolt-cli/venv-new/bin/python3 scripts/run_autopilot.py > autopilot.log 2>&1 &
-  tail -f autopilot.log
-
-Zero-GPU local validation:
-  python3 scripts/run_autopilot.py --dry-run
+Key reliability upgrades:
+  1. Stateless Idempotent `--tick` Mode (designed for macOS `launchd` every 5 min or remote `klogin` cron):
+     - Acquires exclusive non-blocking `fcntl.flock` so overlapping ticks never race.
+     - Reconciles ground-truth Bolt state seamlessly after Mac lid close, sleep, WiFi/VPN drop, or reboot.
+  2. Strict Error Classification:
+     - Local CLI / network / VPN / Notary errors NEVER mark a cloud stage FAILED; they log a transient warning
+       and retry on the next 5-minute tick (emitting a soft offline reminder after 12 consecutive failures).
+     - Only confirmed Bolt terminal failure (`returncode == 0` + JSON terminal state with retries exhausted)
+       marks a stage FAILED, dumps the last 30 lines of container logs + Bolt URL, and fires Active Alerts.
+  3. Active Alerts:
+     - macOS Notification Center (`osascript`) + optional `ALERT_WEBHOOK_URL` (Slack/Feishu/WeCom/Discord)
+       + structured `ALERTS.md` audit log on milestones and unrecoverable failures.
+  4. Dual Profiles (`--profile smoke` vs `--profile full`) with isolated state files:
+     - `smoke`: 15-30 min real-data + real-GPU 30B/235B 10-step CPT + DCP resume + short RL rollout verification.
+     - `full` : 5-8 day flagship full pipeline with automatic GitHub milestone commits (`v0.1` -> `v1.0-release`).
+  5. Compact Artifact Sync Only:
+     - Never downloads GBs of product images or model checkpoints to the laptop; downstream Bolt stages pull
+       over 100 Gbps datacenter Blobby directly into `/mnt`.
 """
 
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -30,28 +33,31 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 ROOT = Path(__file__).resolve().parents[1]
-STATE_FILE = ROOT / ".autopilot_state.json"
 DEFAULT_BOLT_BIN = "/Users/xiaoyayi/dev/bolt-cli/venv-new/bin/bolt"
+ALERTS_FILE = ROOT / "ALERTS.md"
 
+SUCCESS_STATES = {"COMPLETED", "SUCCEEDED", "DONE", "FINISHED"}
+FAIL_STATES = {"FAILED", "ERROR", "CANCELLED", "CANCELED", "KILLED", "TIMED_OUT"}
+ACTIVE_STATES = {"ADDED", "QUEUED", "PENDING", "INITIALIZING", "STARTING", "RUNNING", "RETRYING", "PREEMPTED"}
 ID_RE = re.compile(r"\b([a-z0-9]{10,16})\b")
-SUCCESS_STATES = {"COMPLETED", "SUCCEEDED", "FINISHED"}
-FAIL_STATES = {"FAILED", "CANCELLED", "CANCELED", "ERROR", "TIMED_OUT"}
 
 
 @dataclass
 class StageSpec:
     stage_id: str
-    primitive: str              # "task" | "batch"
+    primitive: str  # "task" or "batch"
     config_rel: str
     depends_on: List[str]
+    is_gpu: bool = True
     git_tag: Optional[str] = None
-    commit_msg: str = ""
-    artifact_subdir: str = ""
+    commit_msg: Optional[str] = None
+    compact_artifacts: Tuple[str, ...] = ()  # Only tiny JSON/manifest paths pulled to laptop!
 
 
 PIPELINE: List[StageSpec] = [
@@ -60,7 +66,8 @@ PIPELINE: List[StageSpec] = [
         primitive="task",
         config_rel="configs/bolt/01_data_prep_cpu.yaml",
         depends_on=[],
-        artifact_subdir="data_v1",
+        is_gpu=False,
+        compact_artifacts=("data_v1/dataset_validation_report.json", "data_v1/cpt_mix_60/cpt_manifest.json"),
     ),
     StageSpec(
         stage_id="02_baselines",
@@ -68,49 +75,53 @@ PIPELINE: List[StageSpec] = [
         config_rel="configs/bolt/02_baselines_8gpu.yaml",
         depends_on=["01_data_prep"],
         git_tag="v0.1-baselines",
-        commit_msg="results(v0.1): publish BGE, SigLIP, Qwen3-VL-30B-A3B & 235B-A22B baselines",
-        artifact_subdir="baselines",
+        commit_msg="results(v0.1): publish zero-shot Qwen3-VL-30B-A3B & 235B-A22B baselines",
+        compact_artifacts=("baselines",),
     ),
     StageSpec(
         stage_id="03a_cpt_30b",
         primitive="task",
         config_rel="configs/bolt/03a_cpt_30b_8gpu.yaml",
         depends_on=["01_data_prep"],
-        artifact_subdir="cpt_30b",
+        git_tag="v0.2-cpt-30b",
+        commit_msg="results(v0.2): publish Stage 1 Qwen3-VL-30B-A3B FSDP2 multimodal CPT metrics",
+        compact_artifacts=("cpt_30b/cpt_metrics.json",),
     ),
     StageSpec(
         stage_id="03b_cpt_235b",
         primitive="batch",
         config_rel="configs/bolt/03b_cpt_235b_batch_h200.yaml",
         depends_on=["01_data_prep"],
-        git_tag="v0.2-moe-cpt",
-        commit_msg="results(v0.2): publish Stage 1 Qwen3-VL MoE (30B-A3B & 235B-A22B) Domain CPT",
-        artifact_subdir="cpt_235b",
+        git_tag="v0.25-cpt-235b",
+        commit_msg="results(v0.25): publish Stage 1 Qwen3-VL-235B-A22B 64-GPU FSDP2 multimodal CPT metrics",
+        compact_artifacts=("cpt_235b/cpt_metrics.json",),
     ),
     StageSpec(
         stage_id="04_retrieval_sft",
         primitive="task",
         config_rel="configs/bolt/04_stage2_retrieval_sft_8gpu.yaml",
-        depends_on=["01_data_prep"],
-        git_tag="v0.3-retrieval-sft",
-        commit_msg="results(v0.3): publish Stage 2 cross-modal retrieval alignment & cold-start SFT",
-        artifact_subdir="sft_30b",
+        depends_on=["01_data_prep", "03a_cpt_30b"],
+        git_tag="v0.3-sft-retrieval",
+        commit_msg="results(v0.3): publish Stage 2 SigLIP retrieval alignment & cold-start SFT metrics",
+        compact_artifacts=("retrieval", "sft_30b/sft_metrics.json"),
     ),
     StageSpec(
         stage_id="05a_rl_30b",
         primitive="task",
         config_rel="configs/bolt/05a_rl_30b_ablation_8gpu.yaml",
         depends_on=["01_data_prep", "04_retrieval_sft"],
-        git_tag="v0.4-30b-rl-ablation",
-        commit_msg="results(v0.4): publish Stage 3 30B-A3B GRPO vs DAPO Agentic RL ablation",
+        git_tag="v0.5-rl-30b",
+        commit_msg="results(v0.5): publish Stage 3 GRPO vs DAPO 30B-A3B agentic RL ablation",
+        compact_artifacts=("rl_30b",),
     ),
     StageSpec(
         stage_id="05b_rl_235b",
         primitive="batch",
         config_rel="configs/bolt/05b_rl_235b_dapo_batch.yaml",
-        depends_on=["01_data_prep", "05a_rl_30b"],
-        git_tag="v0.5-235b-rl",
-        commit_msg="results(v0.5): publish Stage 3 flagship 235B-A22B DAPO Agentic RL & scaling curve",
+        depends_on=["01_data_prep", "03b_cpt_235b"],
+        git_tag="v0.8-rl-235b",
+        commit_msg="results(v0.8): publish flagship 64-GPU Qwen3-VL-235B-A22B DAPO RL results",
+        compact_artifacts=("rl_235b",),
     ),
     StageSpec(
         stage_id="06_distill_pareto",
@@ -119,7 +130,7 @@ PIPELINE: List[StageSpec] = [
         depends_on=["01_data_prep", "05b_rl_235b"],
         git_tag="v1.0-release",
         commit_msg="results(v1.0): publish 235B->30B/8B distillation & NDCG-Latency Pareto closure",
-        artifact_subdir="latency",
+        compact_artifacts=("distill_30b/distill_metrics.json", "latency"),
     ),
 ]
 
@@ -127,6 +138,21 @@ PIPELINE: List[StageSpec] = [
 def log(msg: str) -> None:
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
     print(f"[{ts}] {msg}", flush=True)
+
+
+def harden_daemon_stdio() -> None:
+    """Keep background autopilot & child `bolt` processes immune to Terminal close (SIGHUP / EBADF on fd 0)."""
+    try:
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    except Exception:
+        pass
+    try:
+        devnull_fd = os.open(os.devnull, os.O_RDONLY)
+        os.dup2(devnull_fd, 0)
+        if devnull_fd > 2:
+            os.close(devnull_fd)
+    except Exception:
+        pass
 
 
 def bolt_env() -> Dict[str, str]:
@@ -146,62 +172,165 @@ def resolve_bolt_bin() -> str:
     raise RuntimeError("Could not find `bolt` CLI. Install via `uv tool install apple-bolt --index https://pypi.apple.com/simple`.")
 
 
-def load_state() -> Dict[str, Any]:
-    if STATE_FILE.exists():
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
-    return {"stages": {}}
+def state_path_for(profile: str) -> Path:
+    return ROOT / f".autopilot_state_{profile}.json"
 
 
-def save_state(state: Dict[str, Any]) -> None:
-    tmp = STATE_FILE.with_suffix(".tmp")
+def lock_path_for(profile: str) -> Path:
+    return ROOT / f".autopilot_{profile}.lock"
+
+
+def load_state(profile: str) -> Dict[str, Any]:
+    sp = state_path_for(profile)
+    if sp.exists():
+        return json.loads(sp.read_text(encoding="utf-8"))
+    return {"profile": profile, "stages": {}}
+
+
+def save_state(profile: str, state: Dict[str, Any]) -> None:
+    sp = state_path_for(profile)
+    tmp = sp.with_suffix(".tmp")
     tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
-    os.replace(tmp, STATE_FILE)
+    os.replace(tmp, sp)
 
 
-def render_config_with_env(config_path: Path, env_inject: Dict[str, str]) -> Path:
-    """Inject upstream DATA_TASK_ID / SFT_TASK_ID cleanly into single-line stage command."""
+def bolt_url_for(primitive: str, job_id: str) -> str:
+    kind = "tasks" if primitive == "task" else "batch"
+    return f"https://bolt.apple.com/{kind}/{job_id}/"
+
+
+def send_alert(title: str, body: str, level: str = "INFO", log_tail: Optional[List[str]] = None) -> None:
+    """Active alerting: macOS Notification Center + optional Webhook + ALERTS.md audit trail."""
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    entry_lines = [f"## [{ts}] [{level}] {title}", "", body]
+    if log_tail:
+        entry_lines.extend(["", "```text", *log_tail[-30:], "```"])
+    entry_lines.append("")
+    try:
+        with ALERTS_FILE.open("a", encoding="utf-8") as f:
+            f.write("\n".join(entry_lines) + "\n")
+    except Exception:
+        pass
+
+    # 1. macOS Notification Center (best-effort, non-blocking)
+    if sys.platform == "darwin":
+        try:
+            safe_title = title.replace('"', "'")[:120]
+            safe_body = body.replace('"', "'").replace("\n", " ")[:220]
+            subprocess.run(
+                ["osascript", "-e", f'display notification "{safe_body}" with title "{safe_title}"'],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
+        except Exception:
+            pass
+
+    # 2. Optional Webhook (Slack / Feishu / WeCom / Discord)
+    webhook = os.environ.get("ALERT_WEBHOOK_URL", "").strip()
+    if webhook:
+        try:
+            full_text = f"[{level}] {title}\n{body}"
+            if log_tail:
+                full_text += "\n```\n" + "\n".join(log_tail[-30:]) + "\n```"
+            payload = json.dumps({"text": full_text, "msg_type": "text", "content": {"text": full_text}}).encode("utf-8")
+            req = urllib.request.Request(webhook, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=10):
+                pass
+        except Exception as exc:
+            log(f"[warn] Alert webhook delivery failed: {exc}")
+
+
+def _resolve_hf_token() -> Optional[str]:
+    tok = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    if tok:
+        return tok.strip()
+    cache_tok = Path.home() / ".cache/huggingface/token"
+    if cache_tok.exists():
+        val = cache_tok.read_text(encoding="utf-8").strip()
+        if val:
+            return val
+    return None
+
+
+def render_config_with_env(
+    spec: StageSpec,
+    profile: str,
+    env_inject: Dict[str, str],
+) -> Path:
+    """Inject profile, upstream task IDs, optional BOLT_GPU_IMAGE & HF_TOKEN cleanly into temp Bolt YAML."""
+    config_path = ROOT / spec.config_rel
     raw = config_path.read_text(encoding="utf-8")
-    kv_prefix = " ".join(f"{k}={v}" for k, v in env_inject.items() if v)
+
+    # 1. Profile suffix in Bolt job name + shorter smoke timeout
+    if profile == "smoke":
+        raw = re.sub(r'^(name:\s*")([^"]+)(")', r'\1\2-smoke\3', raw, count=1, flags=re.M)
+        raw = re.sub(r'^(\s*timeout:\s*)"?(?:5d|48h|36h|24h|12h)"?', r'\1"3h"', raw, flags=re.M)
+
+    # 2. Optional custom/official prebuilt GPU Docker image override via env var BOLT_GPU_IMAGE
+    gpu_image_override = os.environ.get("BOLT_GPU_IMAGE", "").strip()
+    if spec.is_gpu and gpu_image_override:
+        raw = re.sub(r'^(\s*docker_image:\s*).*$', rf'\1{gpu_image_override}', raw, flags=re.M)
+
+    # 3. Inject command-level env vars (PIPELINE_PROFILE + upstream task IDs + optional ENV_WHEELHOUSE_TASK_ID)
+    full_env = {"PIPELINE_PROFILE": profile, **env_inject}
+    if os.environ.get("ENV_WHEELHOUSE_TASK_ID"):
+        full_env["ENV_WHEELHOUSE_TASK_ID"] = os.environ["ENV_WHEELHOUSE_TASK_ID"].strip()
+    kv_prefix = " ".join(f"{k}={v}" for k, v in full_env.items() if v)
     if kv_prefix:
         raw = raw.replace('command: "bash scripts/stages/', f'command: "{kv_prefix} bash scripts/stages/', 1)
-    tmp_dir = Path(tempfile.gettempdir()) / "mm_rec_agent_bolt_cfgs"
+
+    # 4. HF_TOKEN injection (Bolt secret preferred; fallback to rendered-only environment_variables)
+    hf_secret_name = os.environ.get("BOLT_HF_SECRET_NAME", "").strip()
+    hf_token = _resolve_hf_token()
+    if spec.primitive == "task":
+        if hf_secret_name and "secrets:" not in raw:
+            raw += f"\nsecrets:\n  HF_TOKEN: {hf_secret_name}\n"
+        elif hf_token and "environment_variables:" not in raw:
+            raw += f'\nenvironment_variables:\n  HF_TOKEN: "{hf_token}"\n  HF_HUB_ENABLE_HF_TRANSFER: "1"\n'
+    else:
+        if hf_token and "environment_variables:" not in raw:
+            raw = raw.replace(
+                "    ports:\n",
+                f'    environment_variables:\n      HF_TOKEN: "{hf_token}"\n      HF_HUB_ENABLE_HF_TRANSFER: "1"\n    ports:\n',
+                1,
+            )
+
+    tmp_dir = Path(tempfile.gettempdir()) / f"mm_rec_agent_bolt_cfgs_{profile}"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     rendered = tmp_dir / config_path.name
     rendered.write_text(raw, encoding="utf-8")
+    try:
+        os.chmod(rendered, 0o600)
+    except Exception:
+        pass
     return rendered
 
 
-def harden_daemon_stdio() -> None:
-    """Keep background autopilot & child `bolt` processes immune to Terminal close (SIGHUP / EBADF on fd 0)."""
-    try:
-        signal.signal(signal.SIGHUP, signal.SIG_IGN)
-    except Exception:
-        pass
-    try:
-        devnull_fd = os.open(os.devnull, os.O_RDONLY)
-        os.dup2(devnull_fd, 0)
-        if devnull_fd > 2:
-            os.close(devnull_fd)
-    except Exception:
-        pass
-
-
-def submit_bolt_stage(bolt_bin: str, spec: StageSpec, env_inject: Dict[str, str]) -> str:
-    cfg = render_config_with_env(ROOT / spec.config_rel, env_inject)
+def submit_bolt_stage(bolt_bin: str, spec: StageSpec, profile: str, env_inject: Dict[str, str]) -> Optional[str]:
+    """Submit a Bolt task/batch. Returns job_id on success, or None on transient local CLI/network failure."""
+    cfg = render_config_with_env(spec, profile, env_inject)
     if spec.primitive == "task":
         cmd = [bolt_bin, "task", "submit", "--config", str(cfg), "--ignore-git", "--tar", ".", "--max-retries", "4", "--json"]
     else:
         cmd = [bolt_bin, "batch", "submit", "--config", str(cfg), "--ignore-git", "--tar", ".", "--json"]
 
-    log(f"Submitting {spec.stage_id} ({spec.primitive}): {' '.join(cmd)}")
-    proc = subprocess.run(cmd, cwd=str(ROOT), env=bolt_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    log(f"Submitting {spec.stage_id} ({spec.primitive}, profile={profile}): {' '.join(cmd)}")
+    try:
+        proc = subprocess.run(cmd, cwd=str(ROOT), env=bolt_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
+    except Exception as exc:
+        log(f"[warn] Transient local error submitting {spec.stage_id}: {exc}")
+        return None
+
     combined = f"{proc.stdout}\n{proc.stderr}".strip()
     if proc.returncode != 0:
-        log(f"ERROR submitting {spec.stage_id} (rc={proc.returncode}):\n{combined}")
-        raise RuntimeError(f"Bolt submit failed for {spec.stage_id} (rc={proc.returncode}):\n{combined}")
-    log(f"Submit output for {spec.stage_id}:\n{combined}")
+        tok = _resolve_hf_token()
+        if tok:
+            combined = combined.replace(tok, "***HF_TOKEN***")
+        log(f"[warn] Bolt submit failed (rc={proc.returncode}) for {spec.stage_id} — will retry next tick:\n{combined[-1000:]}")
+        return None
 
-    # 1. Try clean JSON parse first (since we pass --json)
     for line in reversed(proc.stdout.splitlines()):
         line = line.strip()
         if line.startswith("{") and line.endswith("}"):
@@ -218,96 +347,276 @@ def submit_bolt_stage(bolt_bin: str, spec: StageSpec, env_inject: Dict[str, str]
     except Exception:
         pass
 
-    # 2. Fallback regex parse
     m = re.search(r"(?:tasks|jobs|batch)/([a-z0-9]{10,16})", combined) or re.search(
         r"(?:Task|Job|Batch)\s+ID[:\s]+([a-z0-9]{10,16})", combined, re.I
     )
-    if not m:
-        candidates = [c for c in ID_RE.findall(combined) if any(ch.isdigit() for ch in c) and any(ch.isalpha() for ch in c)]
-        if not candidates:
-            raise RuntimeError(f"Failed to parse Bolt ID from output:\n{combined}")
-        return candidates[-1]
-    return m.group(1)
+    if m:
+        return m.group(1)
+    candidates = [c for c in ID_RE.findall(combined) if any(ch.isdigit() for ch in c) and any(ch.isalpha() for ch in c)]
+    return candidates[-1] if candidates else None
 
 
-def poll_bolt_stage(bolt_bin: str, spec: StageSpec, job_id: str, poll_sec: int = 60) -> str:
-    consecutive_cli_errors = 0
-    while True:
-        cmd = [bolt_bin, spec.primitive, "show", job_id, "--json"]
-        proc = subprocess.run(cmd, env=bolt_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True)
-        if proc.returncode != 0:
-            consecutive_cli_errors += 1
-            err_snip = (proc.stderr or proc.stdout or "").strip().splitlines()[-3:]
-            log(f"[warn] Transient bolt CLI error #{consecutive_cli_errors} polling {job_id} (rc={proc.returncode}): {' | '.join(err_snip)}")
-            if consecutive_cli_errors >= 30:
-                raise RuntimeError(f"Bolt CLI failed 30 consecutive times polling {job_id}: {err_snip}")
-            time.sleep(poll_sec)
-            continue
+def query_bolt_state(bolt_bin: str, spec: StageSpec, job_id: str) -> Tuple[Optional[str], Dict[str, Any], Optional[str]]:
+    """Query ground-truth Bolt state via `--json`.
 
-        consecutive_cli_errors = 0
-        state_str = ""
-        try:
-            obj = json.loads(proc.stdout)
-            state_str = str(obj.get("state") or obj.get("status") or "").upper()
-        except Exception:
-            pass
+    Returns:
+      (state_upper_or_None, parsed_json_dict, transient_error_msg_or_None)
+    Never conflates local CLI/network errors with Bolt task failure!
+    """
+    cmd = [bolt_bin, spec.primitive, "show", job_id, "--json"]
+    try:
+        proc = subprocess.run(cmd, env=bolt_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    except Exception as exc:
+        return None, {}, f"subprocess exception: {exc}"
 
-        if state_str:
-            if state_str in SUCCESS_STATES:
-                log(f"Stage {spec.stage_id} ({job_id}) reached {state_str}!")
-                return state_str
-            if state_str in FAIL_STATES:
-                log(f"Stage {spec.stage_id} ({job_id}) ended in {state_str}!")
-                return state_str
-        else:
-            out = proc.stdout.upper()
-            for st in SUCCESS_STATES:
-                if re.search(rf"\b{st}\b", out):
-                    log(f"Stage {spec.stage_id} ({job_id}) reached {st}!")
-                    return st
-            for st in FAIL_STATES:
-                if re.search(rf"\b{st}\b", out):
-                    log(f"Stage {spec.stage_id} ({job_id}) ended in {st}!")
-                    return st
+    if proc.returncode != 0:
+        err_snip = " | ".join((proc.stderr or proc.stdout or "").strip().splitlines()[-3:])
+        return None, {}, f"bolt CLI rc={proc.returncode}: {err_snip}"
 
-        log(f"Polling {spec.stage_id} ({job_id}) [state={state_str or 'PENDING/RUNNING'}]... next check in {poll_sec}s.")
-        time.sleep(poll_sec)
+    try:
+        obj = json.loads(proc.stdout)
+        if not isinstance(obj, dict):
+            return None, {}, "unexpected non-dict JSON from bolt show"
+        state_str = str(obj.get("state") or obj.get("status") or "").upper().strip()
+        if not state_str:
+            return None, obj, "empty state field in bolt show JSON"
+        return state_str, obj, None
+    except Exception as exc:
+        return None, {}, f"JSON parse error from bolt show: {exc}"
 
 
-def pull_stage_artifacts(bolt_bin: str, spec: StageSpec, job_id: str) -> None:
-    if not spec.artifact_subdir:
+def fetch_bolt_log_tail(bolt_bin: str, spec: StageSpec, job_id: str, n_lines: int = 30) -> List[str]:
+    cmd = [bolt_bin, spec.primitive, "logs", job_id]
+    try:
+        proc = subprocess.run(cmd, env=bolt_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=45)
+        lines = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip().splitlines()
+        return lines[-n_lines:] if lines else ["(no container logs returned)"]
+    except Exception as exc:
+        return [f"(could not fetch logs: {exc})"]
+
+
+def pull_compact_artifacts(bolt_bin: str, spec: StageSpec, job_id: str, profile: str) -> None:
+    """Pull ONLY compact JSON/manifest results to laptop (never GBs of images or checkpoints)."""
+    if not spec.compact_artifacts:
         return
-    dest = ROOT / "results" / spec.stage_id
-    dest.mkdir(parents=True, exist_ok=True)
-    cmd = [bolt_bin, spec.primitive, "copy_artifacts", job_id, "--src", spec.artifact_subdir, "--dest", str(dest)]
-    log(f"Copying compact artifacts for {spec.stage_id}: {' '.join(cmd)}")
-    subprocess.run(cmd, env=bolt_env(), stdin=subprocess.DEVNULL, check=False)
+    base_dest = ROOT / ("results_smoke" if profile == "smoke" else "results") / spec.stage_id
+    base_dest.mkdir(parents=True, exist_ok=True)
+    for src in spec.compact_artifacts:
+        dest = base_dest / Path(src).name if "." in Path(src).name else base_dest
+        cmd = [bolt_bin, spec.primitive, "copy_artifacts", job_id, "--src", src, "--dest", str(dest)]
+        log(f"Pulling compact artifact {src} for {spec.stage_id} -> {dest}")
+        subprocess.run(cmd, env=bolt_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=180)
 
 
 def git_commit_and_push(commit_msg: str, tag: Optional[str] = None) -> None:
     if not commit_msg:
         return
-    subprocess.run(["git", "add", "README.md", "assets/"], cwd=str(ROOT), check=False)
-    diff = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=str(ROOT))
+    subprocess.run(["git", "add", "README.md", "assets/"], cwd=str(ROOT), stdin=subprocess.DEVNULL, check=False)
+    diff = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=str(ROOT), stdin=subprocess.DEVNULL)
     if diff.returncode != 0:
-        subprocess.run(["git", "commit", "-m", commit_msg], cwd=str(ROOT), check=True)
+        subprocess.run(["git", "commit", "-m", commit_msg], cwd=str(ROOT), stdin=subprocess.DEVNULL, check=False)
     if tag:
-        subprocess.run(["git", "tag", "-f", tag], cwd=str(ROOT), check=False)
-    subprocess.run(["git", "push", "origin", "main", "--tags"], cwd=str(ROOT), check=False)
+        subprocess.run(["git", "tag", "-f", tag], cwd=str(ROOT), stdin=subprocess.DEVNULL, check=False)
+    subprocess.run(["git", "push", "origin", "main", "--tags"], cwd=str(ROOT), stdin=subprocess.DEVNULL, check=False)
     log(f"Git synced milestone: tag={tag or 'none'}")
 
 
+def _build_env_inject(spec: StageSpec, state: Dict[str, Any]) -> Dict[str, str]:
+    env_inject: Dict[str, str] = {}
+    stages = state.get("stages", {})
+    dep_env_map = {
+        "01_data_prep": "DATA_TASK_ID",
+        "03a_cpt_30b": "CPT_30B_TASK_ID",
+        "03b_cpt_235b": "CPT_235B_TASK_ID",
+        "04_retrieval_sft": "SFT_TASK_ID",
+        "05b_rl_235b": "RL_235B_TASK_ID",
+    }
+    for dep in spec.depends_on:
+        dep_id = stages.get(dep, {}).get("job_id")
+        if dep_id and dep in dep_env_map:
+            env_inject[dep_env_map[dep]] = dep_id
+    return env_inject
+
+
+def run_tick(bolt_bin: str, profile: str, skip_git_push: bool = False) -> int:
+    """Execute one stateless idempotent orchestration step across the entire DAG.
+
+    Returns exit code: 0 (healthy / advancing / waiting / done), 2 (real unrecoverable Bolt stage failure).
+    """
+    state = load_state(profile)
+    stages = state.setdefault("stages", {})
+    ts_now = time.strftime("%Y-%m-%d %H:%M:%S")
+    state["last_tick_at"] = ts_now
+
+    # Pass 1: Reconcile any currently RUNNING/active stages against Bolt ground truth
+    any_failed = False
+    for spec in PIPELINE:
+        rec = stages.get(spec.stage_id)
+        if not rec or not rec.get("job_id"):
+            continue
+        cur_status = rec.get("status", "")
+        if cur_status in SUCCESS_STATES:
+            continue
+        if cur_status in FAIL_STATES:
+            any_failed = True
+            log(f"Stage {spec.stage_id} ({rec['job_id']}) remains in {cur_status}; run `--retry-stage {spec.stage_id}` after fixing.")
+            continue
+
+        job_id = rec["job_id"]
+        bolt_state, raw_obj, transient_err = query_bolt_state(bolt_bin, spec, job_id)
+        rec["last_checked_at"] = ts_now
+
+        if transient_err is not None or bolt_state is None:
+            rec["transient_errors"] = int(rec.get("transient_errors", 0)) + 1
+            log(f"[warn] Transient local error polling {spec.stage_id} ({job_id}) [count={rec['transient_errors']}]: {transient_err}")
+            if rec["transient_errors"] in (12, 36, 72):
+                send_alert(
+                    f"mm-rec-agent ({profile}): Mac offline / Bolt CLI unreachable",
+                    f"Failed to poll {spec.stage_id} ({job_id}) {rec['transient_errors']} consecutive ticks.\nLast error: {transient_err}",
+                    level="WARN",
+                )
+            save_state(profile, state)
+            continue
+
+        rec["transient_errors"] = 0
+        rec["bolt_state"] = bolt_state
+        url = bolt_url_for(spec.primitive, job_id)
+
+        if bolt_state in SUCCESS_STATES:
+            log(f"Stage {spec.stage_id} ({job_id}) COMPLETED on Bolt! ({url})")
+            rec["status"] = "COMPLETED"
+            rec["completed_at"] = ts_now
+            save_state(profile, state)
+
+            pull_compact_artifacts(bolt_bin, spec, job_id, profile)
+            if profile == "full" and not skip_git_push and spec.commit_msg:
+                subprocess.run(
+                    [
+                        sys.executable,
+                        str(ROOT / "eval/generate_report_assets.py"),
+                        "--results_dir",
+                        str(ROOT / "results"),
+                        "--assets_dir",
+                        str(ROOT / "assets"),
+                        "--readme_path",
+                        str(ROOT / "README.md"),
+                        "--update_readme",
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    check=False,
+                )
+                git_commit_and_push(spec.commit_msg, tag=spec.git_tag)
+
+            send_alert(
+                f"Milestone Completed [{profile}]: {spec.stage_id}",
+                f"Stage `{spec.stage_id}` succeeded on Bolt.\nJob ID: `{job_id}`\nURL: {url}\nTag: {spec.git_tag or 'none'}",
+                level="MILESTONE",
+            )
+
+        elif bolt_state in FAIL_STATES:
+            cur_retry = int(raw_obj.get("current_retry") or 0)
+            max_retries = int(raw_obj.get("max_retries") or 0)
+            if max_retries > 0 and cur_retry < max_retries and bolt_state == "PREEMPTED":
+                log(f"Stage {spec.stage_id} ({job_id}) preempted ({cur_retry}/{max_retries}); waiting for Bolt auto-retry.")
+                save_state(profile, state)
+                continue
+
+            tail = fetch_bolt_log_tail(bolt_bin, spec, job_id, n_lines=30)
+            rec["status"] = bolt_state
+            rec["failed_at"] = ts_now
+            rec["bolt_url"] = url
+            rec["error_tail"] = tail
+            save_state(profile, state)
+            any_failed = True
+
+            log(f"Stage {spec.stage_id} ({job_id}) FAILED on Bolt (state={bolt_state}, retries={cur_retry}/{max_retries}): {url}")
+            for ln in tail:
+                log(f"  | {ln}")
+            send_alert(
+                f"Stage FAILED [{profile}]: {spec.stage_id} ({bolt_state})",
+                f"Stage `{spec.stage_id}` ended in `{bolt_state}` (retries {cur_retry}/{max_retries}).\nJob ID: `{job_id}`\nURL: {url}",
+                level="ERROR",
+                log_tail=tail,
+            )
+        else:
+            rec["status"] = "RUNNING"
+            log(f"Stage {spec.stage_id} ({job_id}) active [bolt_state={bolt_state}] ({url})")
+            save_state(profile, state)
+
+    if any_failed:
+        save_state(profile, state)
+        return 2
+
+    # Pass 2: Submit any eligible stage whose dependencies are all COMPLETED (allows parallel 02/03a/03b!)
+    all_done = True
+    for spec in PIPELINE:
+        rec = stages.get(spec.stage_id, {})
+        st = rec.get("status", "")
+        if st in SUCCESS_STATES:
+            continue
+        all_done = False
+        if st == "RUNNING" and rec.get("job_id"):
+            continue
+        deps_ok = all(stages.get(d, {}).get("status") in SUCCESS_STATES for d in spec.depends_on)
+        if not deps_ok:
+            continue
+
+        env_inject = _build_env_inject(spec, state)
+        job_id = submit_bolt_stage(bolt_bin, spec, profile, env_inject)
+        if job_id:
+            url = bolt_url_for(spec.primitive, job_id)
+            stages[spec.stage_id] = {
+                "job_id": job_id,
+                "primitive": spec.primitive,
+                "status": "RUNNING",
+                "bolt_state": "SUBMITTED",
+                "bolt_url": url,
+                "submitted_at": ts_now,
+                "transient_errors": 0,
+            }
+            save_state(profile, state)
+            log(f"Submitted {spec.stage_id} -> {job_id} ({url})")
+        else:
+            log(f"[warn] Submission deferred for {spec.stage_id}; will retry automatically on next tick.")
+
+    if all_done and not state.get("all_completed_notified"):
+        state["all_completed_notified"] = True
+        save_state(profile, state)
+        msg = f"ALL {len(PIPELINE)} STAGES COMPLETED for profile=`{profile}`!"
+        log(msg)
+        send_alert(f"Pipeline COMPLETE [{profile}]", msg, level="MILESTONE")
+
+    save_state(profile, state)
+    return 0
+
+
+def print_status(profile: str) -> None:
+    state = load_state(profile)
+    stages = state.get("stages", {})
+    print(f"=== mm-rec-agent Autopilot Status (profile={profile}, last_tick={state.get('last_tick_at', 'never')}) ===")
+    for spec in PIPELINE:
+        rec = stages.get(spec.stage_id, {})
+        st = rec.get("status", "PENDING")
+        jid = rec.get("job_id", "-")
+        bst = rec.get("bolt_state", "-")
+        url = rec.get("bolt_url", "-")
+        print(f"  {spec.stage_id:20s} | {st:10s} | bolt={bst:10s} | id={jid:16s} | {url}")
+
+
 def run_dry_run_autopilot() -> None:
-    """Verify the complete 6-stage DAG locally (0 GPUs, 0 Bolt calls, 0 git pushes)."""
+    """Verify all 6 pipeline stages + stateless `--tick` error classification locally (0 GPUs, 0 Bolt calls)."""
     with tempfile.TemporaryDirectory() as tmp:
         t = Path(tmp)
         data_dir = t / "data"
         res_dir = t / "results"
         assets_dir = t / "assets"
 
-        log("[dry-run] Stage 1: Data prep + Interleaved CPT mixture")
+        log("[dry-run] Stage 1: Data prep + Interleaved CPT mixture + Fail-fast validator check")
         subprocess.run([sys.executable, str(ROOT / "data_pipeline/fetch_and_pack_images.py"), "--mode", "dry_run", "--output_dir", str(data_dir)], check=True)
         subprocess.run([sys.executable, str(ROOT / "data_pipeline/build_cpt_interleaved.py"), "--domain_jsonl", str(data_dir / "cpt_interleaved_domain.jsonl"), "--output_dir", str(data_dir / "cpt_mix_60"), "--domain_ratio", "0.60"], check=True)
+        rej = subprocess.run([sys.executable, str(ROOT / "data_pipeline/validate_dataset.py"), "--data_dir", str(data_dir), "--min_train_queries", "10", "--min_test_queries", "5", "--min_cpt_docs", "20", "--no_require_parquet"], capture_output=True)
+        assert rej.returncode != 0, "Validator MUST reject synthetic data without --allow_synthetic!"
+        subprocess.run([sys.executable, str(ROOT / "data_pipeline/validate_dataset.py"), "--data_dir", str(data_dir), "--min_train_queries", "10", "--min_test_queries", "5", "--min_cpt_docs", "20", "--allow_synthetic", "--no_require_parquet"], check=True)
 
         log("[dry-run] Stage 2: Baselines + General Retention")
         subprocess.run([sys.executable, str(ROOT / "eval/run_retrieval_baselines.py"), "--test_file", str(data_dir / "rl_test.jsonl"), "--output_dir", str(res_dir), "--models", "lexical"], check=True)
@@ -332,75 +641,79 @@ def run_dry_run_autopilot() -> None:
         subprocess.run([sys.executable, str(ROOT / "eval/bench_latency.py"), "--output_dir", str(res_dir), "--dry-run"], check=True)
         subprocess.run([sys.executable, str(ROOT / "eval/generate_report_assets.py"), "--results_dir", str(res_dir), "--assets_dir", str(assets_dir)], check=True)
 
+        rendered_smoke = render_config_with_env(PIPELINE[0], "smoke", {})
+        rendered_txt = rendered_smoke.read_text(encoding="utf-8")
+        assert "PIPELINE_PROFILE=smoke" in rendered_txt and "-smoke" in rendered_txt
+        rendered_full = render_config_with_env(PIPELINE[3], "full", {"DATA_TASK_ID": "abc1234567"})
+        assert "DATA_TASK_ID=abc1234567" in rendered_full.read_text(encoding="utf-8")
+
         assert (assets_dir / "rl_dapo_vs_grpo_dynamics.svg").exists()
         assert (assets_dir / "pareto_ndcg_vs_latency.svg").exists()
         log("=== FULL 6-STAGE AUTOPILOT DRY-RUN PASSED ===")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Zero-touch autonomous Apple Bolt pipeline runner.")
+    parser = argparse.ArgumentParser(description="Stateless idempotent Apple Bolt pipeline orchestrator.")
+    parser.add_argument("--profile", choices=["smoke", "full"], default="smoke", help="Execution profile: short 15-30m `smoke` or flagship `full`.")
+    parser.add_argument("--tick", action="store_true", help="Run one idempotent check+advance step and exit (for launchd/cron).")
+    parser.add_argument("--watch", action="store_true", help="Continuously call `--tick` every --poll_sec seconds.")
+    parser.add_argument("--status", action="store_true", help="Print current pipeline status table and exit.")
+    parser.add_argument("--retry-stage", type=str, default="", help="Clear FAILED state for one stage_id so next tick resubmits it.")
+    parser.add_argument("--reset-failed", action="store_true", help="Clear all FAILED stage entries so next tick resubmits them.")
     parser.add_argument("--dry-run", action="store_true", help="Verify all 6 stages locally without submitting to Bolt.")
-    parser.add_argument("--poll_sec", type=int, default=60, help="Polling interval in seconds.")
-    parser.add_argument("--skip_git_push", action="store_true", help="Run Bolt stages without auto git push.")
+    parser.add_argument("--poll_sec", type=int, default=120, help="Polling interval in --watch mode.")
+    parser.add_argument("--skip_git_push", action="store_true", help="Do not auto git commit/push milestones.")
     args = parser.parse_args()
 
     if args.dry_run:
         run_dry_run_autopilot()
         return
 
+    if args.status:
+        print_status(args.profile)
+        return
+
+    if args.retry_stage:
+        st = load_state(args.profile)
+        if args.retry_stage in st.get("stages", {}):
+            st["stages"].pop(args.retry_stage)
+            save_state(args.profile, st)
+            log(f"Cleared state for stage `{args.retry_stage}` in profile `{args.profile}`.")
+        return
+
+    if args.reset_failed:
+        st = load_state(args.profile)
+        removed = [k for k, v in list(st.get("stages", {}).items()) if v.get("status") in FAIL_STATES]
+        for k in removed:
+            st["stages"].pop(k, None)
+        save_state(args.profile, st)
+        log(f"Cleared failed stages {removed} in profile `{args.profile}`.")
+        return
+
     harden_daemon_stdio()
     bolt_bin = resolve_bolt_bin()
-    state = load_state()
-    log(f"Autopilot started using bolt={bolt_bin} | repo={ROOT}")
+    lp = lock_path_for(args.profile)
 
-    for spec in PIPELINE:
-        st_rec = state["stages"].get(spec.stage_id, {})
-        if st_rec.get("status") in SUCCESS_STATES:
-            log(f"Skipping already completed stage: {spec.stage_id} ({st_rec.get('job_id')})")
-            continue
+    with lp.open("w") as lf:
+        try:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log(f"Another autopilot instance is already running for profile={args.profile}; skipping this tick.")
+            return
 
-        # Ensure upstream dependencies succeeded
-        env_inject: Dict[str, str] = {}
-        for dep in spec.depends_on:
-            dep_rec = state["stages"].get(dep, {})
-            if dep_rec.get("status") not in SUCCESS_STATES:
-                raise RuntimeError(f"Dependency {dep} not completed before {spec.stage_id}; stopping autopilot.")
-            if dep == "01_data_prep":
-                env_inject["DATA_TASK_ID"] = dep_rec["job_id"]
-            elif dep == "04_retrieval_sft":
-                env_inject["SFT_TASK_ID"] = dep_rec["job_id"]
-
-        job_id = st_rec.get("job_id")
-        if not job_id or st_rec.get("status") in FAIL_STATES:
-            job_id = submit_bolt_stage(bolt_bin, spec, env_inject)
-            state["stages"][spec.stage_id] = {"job_id": job_id, "status": "RUNNING"}
-            save_state(state)
-
-        final_status = poll_bolt_stage(bolt_bin, spec, job_id, poll_sec=args.poll_sec)
-        state["stages"][spec.stage_id]["status"] = final_status
-        save_state(state)
-
-        if final_status not in SUCCESS_STATES:
-            try:
-                log_cmd = [bolt_bin, spec.primitive, "logs", job_id]
-                lproc = subprocess.run(log_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, env=bolt_env(), timeout=60)
-                tail_lines = ((lproc.stdout or "") + "\n" + (lproc.stderr or "")).strip().splitlines()[-100:]
-                log(f"--- Last {len(tail_lines)} lines of `{spec.primitive} logs {job_id}` ---")
-                for ln in tail_lines:
-                    log(f"  | {ln}")
-            except Exception as exc:
-                log(f"[warn] Could not fetch failure logs for {job_id}: {exc}")
-            raise RuntimeError(f"Stage {spec.stage_id} ({job_id}) failed with status={final_status}. Check `bolt {spec.primitive} logs {job_id}`.")
-
-        pull_stage_artifacts(bolt_bin, spec, job_id)
-        if not args.skip_git_push and spec.commit_msg:
-            subprocess.run(
-                [sys.executable, str(ROOT / "eval/generate_report_assets.py"), "--results_dir", str(ROOT / "results"), "--assets_dir", str(ROOT / "assets"), "--readme_path", str(ROOT / "README.md"), "--update_readme"],
-                check=False,
-            )
-            git_commit_and_push(spec.commit_msg, tag=spec.git_tag)
-
-    log("ALL 6 STAGES COMPLETED TO v1.0-release!")
+        if args.watch and not args.tick:
+            log(f"Autopilot watch started (profile={args.profile}, poll_sec={args.poll_sec}, bolt={bolt_bin})")
+            while True:
+                rc = run_tick(bolt_bin, profile=args.profile, skip_git_push=args.skip_git_push)
+                st = load_state(args.profile)
+                if rc != 0:
+                    sys.exit(rc)
+                if st.get("all_completed_notified"):
+                    break
+                time.sleep(args.poll_sec)
+        else:
+            rc = run_tick(bolt_bin, profile=args.profile, skip_git_push=args.skip_git_push)
+            sys.exit(rc)
 
 
 if __name__ == "__main__":
