@@ -79,7 +79,14 @@ def run_vllm_offline(
     # (e.g. trtllm_mnnvl_allreduce) so vLLM uses precompiled NCCL/CUDA kernels without ninja+nvcc builds.
     has_nvcc = bool(shutil.which("nvcc") or Path("/usr/local/cuda/bin/nvcc").exists())
     if not has_nvcc:
+        os.environ["MM_DISABLE_FLASHINFER_JIT"] = "1"
+        site_dir = str(ROOT / "scripts" / "bolt_site")
+        cur_pp = os.environ.get("PYTHONPATH", "")
+        if site_dir not in cur_pp.split(":"):
+            os.environ["PYTHONPATH"] = f"{site_dir}:{cur_pp}" if cur_pp else site_dir
         os.environ.setdefault("VLLM_ALLREDUCE_USE_SYMM_MEM", "0")
+        os.environ.setdefault("VLLM_USE_FLASHINFER_ALLREDUCE", "0")
+        os.environ.setdefault("VLLM_FLASHINFER_ALLREDUCE_FUSION", "0")
         os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
         os.environ.setdefault("VLLM_USE_FLASHINFER_MOE_FP16", "0")
         os.environ.setdefault("VLLM_USE_FLASHINFER_MOE_BF16", "0")
@@ -116,7 +123,14 @@ def run_vllm_offline(
 
     prompts = []
     for row in test_rows:
-        imgs = [Image.open(rp).convert("RGB") for rp in (resolve_image_path(p, data_root) for p in row.get("images", [])) if rp.exists()]
+        imgs = []
+        for raw_p in row.get("images", []):
+            rp = resolve_image_path(raw_p, data_root)
+            if rp.exists():
+                with Image.open(rp) as im:
+                    rgb = im.convert("RGB")
+                    rgb.thumbnail((448, 448), Image.Resampling.LANCZOS)
+                    imgs.append(rgb)
         text_prompt = (
             f"<|im_start|>system\n{row['prompt'][0]['content']}<|im_end|>\n"
             f"<|im_start|>user\n{row['prompt'][1]['content'].replace('<image>', '<|vision_start|><|image_pad|><|vision_end|>')}<|im_end|>\n"
