@@ -2,6 +2,11 @@
 # Stage 3b: 64-GPU Multi-Node FSDP2 Multimodal Interleaved CPT — Qwen3-VL-235B-A22B (Bolt Batch)
 set -euo pipefail
 
+# Keep multi-node RDMA/EFA net plugin active, but disable config-based NCCL tuner if no config path is provided
+if [[ -z "${NCCL_TUNER_CONFIG_PATH:-}" ]]; then
+  export NCCL_TUNER_PLUGIN="${NCCL_TUNER_PLUGIN:-none}"
+fi
+
 PROFILE="${PIPELINE_PROFILE:-full}"
 : "${DATA_TASK_ID:?DATA_TASK_ID is required}"
 

@@ -302,6 +302,9 @@ def render_config_with_env(
         # Single-node 8-GPU tasks communicate over intra-node NVLink/SHM; bypass GCP's external
         # config_checker_shim (`guest_config_checker.cc -> 3`) which requires multi-node RDMA config files.
         env_block_items.append(("NCCL_NET_PLUGIN", "none"))
+        env_block_items.append(("NCCL_TUNER_PLUGIN", "none"))
+        env_block_items.append(("NCCL_PROFILER_PLUGIN", "none"))
+        env_block_items.append(("NCCL_ENV_PLUGIN", "none"))
         env_block_items.append(("NCCL_IB_DISABLE", "1"))
     hf_token = _resolve_hf_token()
     if hf_token:

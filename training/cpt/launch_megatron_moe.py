@@ -120,6 +120,9 @@ def init_distributed() -> Tuple[int, int, int, Any]:
     # Path B: torchrun / env:// rendezvous (single-node NVLink/SHM)
     if not os.environ.get("IRISCTL_ROLE") and not os.environ.get("NCCL_SHIMNET_GUEST_CONFIG_CHECKER_CONFIG_FILE"):
         os.environ.setdefault("NCCL_NET_PLUGIN", "none")
+        os.environ.setdefault("NCCL_TUNER_PLUGIN", "none")
+        os.environ.setdefault("NCCL_PROFILER_PLUGIN", "none")
+        os.environ.setdefault("NCCL_ENV_PLUGIN", "none")
         os.environ.setdefault("NCCL_IB_DISABLE", "1")
     rank = int(os.environ.get("RANK", "0"))
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))

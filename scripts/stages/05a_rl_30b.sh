@@ -6,6 +6,11 @@ if [[ -z "${NCCL_SHIMNET_GUEST_CONFIG_CHECKER_CONFIG_FILE:-}" ]]; then
   export NCCL_NET_PLUGIN="${NCCL_NET_PLUGIN:-none}"
   export NCCL_IB_DISABLE="${NCCL_IB_DISABLE:-1}"
 fi
+if [[ -z "${NCCL_TUNER_CONFIG_PATH:-}" ]]; then
+  export NCCL_TUNER_PLUGIN="${NCCL_TUNER_PLUGIN:-none}"
+  export NCCL_PROFILER_PLUGIN="${NCCL_PROFILER_PLUGIN:-none}"
+  export NCCL_ENV_PLUGIN="${NCCL_ENV_PLUGIN:-none}"
+fi
 
 : "${DATA_TASK_ID:?DATA_TASK_ID is required}"
 python3 scripts/stage_bolt_data.py --task_id "${DATA_TASK_ID}" --src data_v1 --dst /mnt/data

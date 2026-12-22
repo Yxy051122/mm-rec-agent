@@ -69,6 +69,9 @@ def run_vllm_offline(
     # (config_checker_shim returns error 3 when NCCL_SHIMNET_GUEST_CONFIG_CHECKER_CONFIG_FILE is unset).
     if not os.environ.get("IRISCTL_ROLE") and not os.environ.get("NCCL_SHIMNET_GUEST_CONFIG_CHECKER_CONFIG_FILE"):
         os.environ.setdefault("NCCL_NET_PLUGIN", "none")
+        os.environ.setdefault("NCCL_TUNER_PLUGIN", "none")
+        os.environ.setdefault("NCCL_PROFILER_PLUGIN", "none")
+        os.environ.setdefault("NCCL_ENV_PLUGIN", "none")
         os.environ.setdefault("NCCL_IB_DISABLE", "1")
 
     from vllm import LLM, SamplingParams

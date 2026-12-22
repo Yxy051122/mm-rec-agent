@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Keep multi-node RDMA/EFA net plugin active, but disable config-based NCCL tuner if no config path is provided
+if [[ -z "${NCCL_TUNER_CONFIG_PATH:-}" ]]; then
+  export NCCL_TUNER_PLUGIN="${NCCL_TUNER_PLUGIN:-none}"
+fi
+
 : "${DATA_TASK_ID:?DATA_TASK_ID is required}"
 python3 scripts/stage_bolt_data.py --task_id "${DATA_TASK_ID}" --src data_v1 --dst /mnt/data
 
