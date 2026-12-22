@@ -45,13 +45,22 @@ def bench_vllm(
         os.environ.setdefault("NCCL_PROFILER_PLUGIN", "none")
         os.environ.setdefault("NCCL_ENV_PLUGIN", "none")
         os.environ.setdefault("NCCL_IB_DISABLE", "1")
-    if not (shutil.which("nvcc") or Path("/usr/local/cuda/bin/nvcc").exists()):
+    has_nvcc = bool(shutil.which("nvcc") or Path("/usr/local/cuda/bin/nvcc").exists())
+    if not has_nvcc:
+        os.environ["MM_DISABLE_FLASHINFER_JIT"] = "1"
+        site_dir = str(ROOT / "scripts" / "bolt_site")
+        cur_pp = os.environ.get("PYTHONPATH", "")
+        if site_dir not in cur_pp.split(":"):
+            os.environ["PYTHONPATH"] = f"{site_dir}:{cur_pp}" if cur_pp else site_dir
         os.environ.setdefault("VLLM_ALLREDUCE_USE_SYMM_MEM", "0")
+        os.environ.setdefault("VLLM_USE_FLASHINFER_ALLREDUCE", "0")
+        os.environ.setdefault("VLLM_FLASHINFER_ALLREDUCE_FUSION", "0")
         os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
         os.environ.setdefault("VLLM_USE_FLASHINFER_MOE_FP16", "0")
         os.environ.setdefault("VLLM_USE_FLASHINFER_MOE_BF16", "0")
         os.environ.setdefault("VLLM_USE_FLASHINFER_MOE_FP8", "0")
         os.environ.setdefault("VLLM_USE_FLASHINFER_MOE_MXFP4_MXFP8", "0")
+        os.environ.setdefault("VLLM_ATTENTION_BACKEND", "TRITON_ATTN")
     from vllm import LLM, SamplingParams
 
     kwargs: Dict[str, Any] = {
@@ -66,6 +75,30 @@ def bench_vllm(
     if quantization in ("fp8", "awq"):
         kwargs["quantization"] = quantization
 
+    if not has_nvcc:
+        try:
+            from vllm.engine.arg_utils import EngineArgs
+
+            if "attention_config" in getattr(EngineArgs, "__dataclass_fields__", {}):
+                chosen = None
+                try:
+                    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+                    for cand in ("TRITON_ATTN", "TRITON_ATTN_VLLM_V1"):
+                        if cand in AttentionBackendEnum.__members__:
+                            chosen = AttentionBackendEnum[cand]
+                            break
+                except Exception:
+                    chosen = "TRITON_ATTN"
+                if chosen is not None:
+                    try:
+                        from vllm.config import AttentionConfig
+
+                        kwargs["attention_config"] = AttentionConfig(backend=chosen)
+                    except Exception:
+                        kwargs["attention_config"] = {"backend": str(chosen.name if hasattr(chosen, "name") else chosen)}
+        except Exception:
+            pass
     llm = LLM(**kwargs)
     sampling = SamplingParams(temperature=0.0, max_tokens=512)
 

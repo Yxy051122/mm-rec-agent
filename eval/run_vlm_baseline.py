@@ -180,6 +180,7 @@ def run_vllm_offline(
         os.environ.setdefault("VLLM_USE_FLASHINFER_MOE_BF16", "0")
         os.environ.setdefault("VLLM_USE_FLASHINFER_MOE_FP8", "0")
         os.environ.setdefault("VLLM_USE_FLASHINFER_MOE_MXFP4_MXFP8", "0")
+        os.environ.setdefault("VLLM_ATTENTION_BACKEND", "TRITON_ATTN")
 
     from vllm import LLM, SamplingParams
 
@@ -206,6 +207,32 @@ def run_vllm_offline(
                 f"enabling enforce_eager=True, max_model_len={llm_kwargs['max_model_len']}, max_num_seqs=16",
                 flush=True,
             )
+
+    if not has_nvcc:
+        try:
+            from vllm.engine.arg_utils import EngineArgs
+
+            if "attention_config" in getattr(EngineArgs, "__dataclass_fields__", {}):
+                chosen = None
+                try:
+                    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+                    for cand in ("TRITON_ATTN", "TRITON_ATTN_VLLM_V1"):
+                        if cand in AttentionBackendEnum.__members__:
+                            chosen = AttentionBackendEnum[cand]
+                            break
+                except Exception:
+                    chosen = "TRITON_ATTN"
+                if chosen is not None:
+                    try:
+                        from vllm.config import AttentionConfig
+
+                        llm_kwargs["attention_config"] = AttentionConfig(backend=chosen)
+                    except Exception:
+                        llm_kwargs["attention_config"] = {"backend": str(chosen.name if hasattr(chosen, "name") else chosen)}
+                    print(f"[run_vlm_baseline] Forcing non-JIT attention backend={chosen} (nvcc absent)", flush=True)
+        except Exception as exc:
+            print(f"[run_vlm_baseline] Note: attention_config probe skipped ({exc})", flush=True)
 
     llm = LLM(**llm_kwargs)
     sampling = SamplingParams(temperature=0.0, max_tokens=max_tokens)

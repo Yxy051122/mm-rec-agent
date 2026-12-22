@@ -25,6 +25,7 @@ import os
 import subprocess
 import sys
 import time
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -107,11 +108,13 @@ def init_distributed() -> Tuple[int, int, int, Any]:
             rank = int(batch.role_rank())
             local_rank = int(batch.local_rank())
             torch.cuda.set_device(local_rank)
+            os.environ.setdefault("TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC", "3600")
             dist.init_process_group(
                 backend="nccl",
                 init_method=f"tcp://{server_addr}",
                 world_size=world_size,
                 rank=rank,
+                timeout=timedelta(hours=2),
             )
             return rank, local_rank, world_size, torch.device(f"cuda:{local_rank}")
     except Exception:
@@ -129,7 +132,14 @@ def init_distributed() -> Tuple[int, int, int, Any]:
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     torch.cuda.set_device(local_rank)
     if world_size > 1:
-        dist.init_process_group(backend="nccl", init_method="env://", world_size=world_size, rank=rank)
+        os.environ.setdefault("TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC", "3600")
+        dist.init_process_group(
+            backend="nccl",
+            init_method="env://",
+            world_size=world_size,
+            rank=rank,
+            timeout=timedelta(hours=2),
+        )
     return rank, local_rank, world_size, torch.device(f"cuda:{local_rank}")
 
 
@@ -518,13 +528,25 @@ def _init_dcp_gloo_group() -> Any:
     if not os.environ.get("GLOO_SOCKET_IFNAME") and os.environ.get("NCCL_SOCKET_IFNAME"):
         os.environ["GLOO_SOCKET_IFNAME"] = os.environ["NCCL_SOCKET_IFNAME"]
     try:
-        gloo_pg = dist.new_group(backend="gloo")
+        gloo_pg = dist.new_group(backend="gloo", timeout=timedelta(hours=2))
         dist.barrier(group=gloo_pg)
         return gloo_pg
     except Exception as exc:
         if dist.get_rank() == 0:
             print(f"[fsdp2] Warning: could not init Gloo PG for DCP ({exc}); using default PG.", flush=True)
         return None
+
+
+def _cpu_barrier(dcp_pg: Any = None) -> None:
+    """Barrier on CPU Gloo PG when available so slow Blobby uploads never trip the NCCL GPU watchdog."""
+    import torch.distributed as dist
+
+    if not dist.is_initialized():
+        return
+    if dcp_pg is not None:
+        dist.barrier(group=dcp_pg)
+    else:
+        dist.barrier()
 
 
 def _ensure_adamw_state_initialized(optimizer: Any) -> None:
@@ -603,8 +625,7 @@ def _save_dcp_checkpoint(
         dist.barrier()
     if upload_to_bolt:
         report_bolt_checkpoint(step, rank)
-        if dist.is_initialized():
-            dist.barrier()
+        _cpu_barrier(dcp_pg)
     return ckpt_path
 
 
@@ -692,8 +713,9 @@ def run_fsdp2_multimodal_cpt(
         if torch.cuda.is_available()
         else 141.0
     )
-    # Use BF16 params on 80GB H100 for 30B (avoids 61GB/GPU FP32 AdamW tightness); keep FP32 master weights on >=100GB H200/B200
-    master_dtype = torch.bfloat16 if ("235B" in model_name or (vram_gb < 100.0 and "30B" in model_name)) else torch.float32
+    # Use BF16 sharded master weights for 30B & 235B MoE CPT (FP32 grad reduce stays active via MixedPrecisionPolicy;
+    # halves VRAM & DCP checkpoint size so Blobby uploads complete in minutes instead of >10m)
+    master_dtype = torch.bfloat16 if ("235B" in model_name or "30B" in model_name) else torch.float32
     if rank == 0:
         print(
             f"[fsdp2] Building meta model {model_name} on world_size={world_size} "
@@ -892,8 +914,7 @@ def run_fsdp2_multimodal_cpt(
                     dist.barrier()
                 # Upload to Bolt Blobby AFTER local round-trip verification (bolt.checkpoint() clears local dir)
                 report_bolt_checkpoint(step, rank)
-                if dist.is_initialized():
-                    dist.barrier()
+                _cpu_barrier(dcp_pg)
 
     # Confirm real multimodal batches were processed across the cluster
     mm_count_t = torch.tensor([mm_batches], device=device, dtype=torch.long)
