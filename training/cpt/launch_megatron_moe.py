@@ -498,7 +498,54 @@ def _prepare_multimodal_batch(
     return batch, is_mm
 
 
-def _save_dcp_checkpoint(model: Any, optimizer: Any, save_dir: Path, step: int, lm_loss: float, rank: int) -> Path:
+def _init_dcp_gloo_group() -> Any:
+    """Create a CPU Gloo process group for DCP metadata coordination (avoids GPU OOM in NCCL gather_object)."""
+    import torch.distributed as dist
+
+    if not dist.is_initialized():
+        return None
+    if not os.environ.get("GLOO_SOCKET_IFNAME") and os.environ.get("NCCL_SOCKET_IFNAME"):
+        os.environ["GLOO_SOCKET_IFNAME"] = os.environ["NCCL_SOCKET_IFNAME"]
+    try:
+        gloo_pg = dist.new_group(backend="gloo")
+        dist.barrier(group=gloo_pg)
+        return gloo_pg
+    except Exception as exc:
+        if dist.get_rank() == 0:
+            print(f"[fsdp2] Warning: could not init Gloo PG for DCP ({exc}); using default PG.", flush=True)
+        return None
+
+
+def _ensure_adamw_state_initialized(optimizer: Any) -> None:
+    """Pre-allocate sharded AdamW state placeholders before DCP load on fresh/cleared optimizers."""
+    import torch
+
+    if len(optimizer.state) > 0:
+        return
+    is_fused = any(bool(g.get("fused", False)) for g in optimizer.param_groups)
+    for group in optimizer.param_groups:
+        for param in group["params"]:
+            if param in optimizer.state:
+                continue
+            step_dev = param.device if is_fused else torch.device("cpu")
+            optimizer.state[param] = {
+                "step": torch.zeros((), dtype=torch.float32, device=step_dev),
+                "exp_avg": torch.zeros_like(param, memory_format=torch.preserve_format),
+                "exp_avg_sq": torch.zeros_like(param, memory_format=torch.preserve_format),
+            }
+
+
+def _save_dcp_checkpoint(
+    model: Any,
+    optimizer: Any,
+    save_dir: Path,
+    step: int,
+    lm_loss: float,
+    rank: int,
+    dcp_pg: Any = None,
+    keep_last: int = 1,
+) -> Path:
+    import shutil
     import torch.distributed as dist
     import torch.distributed.checkpoint as dcp
     from torch.distributed.checkpoint.state_dict import get_state_dict
@@ -506,7 +553,10 @@ def _save_dcp_checkpoint(model: Any, optimizer: Any, save_dir: Path, step: int, 
     ckpt_path = save_dir / f"dcp_step_{step:06d}"
     ckpt_path.mkdir(parents=True, exist_ok=True)
     model_sd, optim_sd = get_state_dict(model, optimizer)
-    dcp.save({"model": model_sd, "optimizer": optim_sd}, checkpoint_id=str(ckpt_path))
+    save_kwargs: Dict[str, Any] = {"checkpoint_id": str(ckpt_path)}
+    if dcp_pg is not None:
+        save_kwargs["process_group"] = dcp_pg
+    dcp.save({"model": model_sd, "optimizer": optim_sd}, **save_kwargs)
     if dist.is_initialized():
         dist.barrier()
     if rank == 0:
@@ -519,19 +569,42 @@ def _save_dcp_checkpoint(model: Any, optimizer: Any, save_dir: Path, step: int, 
                 "world_size": dist.get_world_size() if dist.is_initialized() else 1,
             },
         )
+        # Prune older DCP checkpoints so multi-hundred-GB 30B/235B runs never fill NVMe
+        old_ckpts = sorted(
+            [d for d in save_dir.glob("dcp_step_*") if d.is_dir() and d != ckpt_path],
+            key=lambda d: d.name,
+        )
+        for stale in old_ckpts[: max(0, len(old_ckpts) - max(0, keep_last - 1))]:
+            shutil.rmtree(stale, ignore_errors=True)
+    if dist.is_initialized():
+        dist.barrier()
     report_bolt_checkpoint(step, rank)
     return ckpt_path
 
 
-def _load_dcp_checkpoint(model: Any, optimizer: Any, ckpt_path: Path) -> None:
+def _load_dcp_checkpoint(model: Any, optimizer: Any, ckpt_path: Path, dcp_pg: Any = None) -> None:
     import torch.distributed as dist
     import torch.distributed.checkpoint as dcp
-    from torch.distributed.checkpoint.state_dict import get_state_dict, set_state_dict
+    from torch.distributed.checkpoint.default_planner import DefaultLoadPlanner
+    from torch.distributed.checkpoint.state_dict import StateDictOptions, get_state_dict, set_state_dict
 
+    _ensure_adamw_state_initialized(optimizer)
     model_sd, optim_sd = get_state_dict(model, optimizer)
     state = {"model": model_sd, "optimizer": optim_sd}
-    dcp.load(state, checkpoint_id=str(ckpt_path))
-    set_state_dict(model, optimizer, model_state_dict=state["model"], optim_state_dict=state["optimizer"])
+    load_kwargs: Dict[str, Any] = {
+        "checkpoint_id": str(ckpt_path),
+        "planner": DefaultLoadPlanner(allow_partial_load=True),
+    }
+    if dcp_pg is not None:
+        load_kwargs["process_group"] = dcp_pg
+    dcp.load(state, **load_kwargs)
+    set_state_dict(
+        model,
+        optimizer,
+        model_state_dict=state["model"],
+        optim_state_dict=state["optimizer"],
+        options=StateDictOptions(strict=False),
+    )
     if dist.is_initialized():
         dist.barrier()
 
@@ -554,6 +627,7 @@ def run_fsdp2_multimodal_cpt(
     from transformers import AutoConfig, AutoModelForImageTextToText, AutoProcessor
 
     rank, local_rank, world_size, device = init_distributed()
+    dcp_pg = _init_dcp_gloo_group()
     model_name = str(cfg.get("model", {}).get("name_or_path", "Qwen/Qwen3-VL-30B-A3B-Instruct"))
 
     # Guard against accidental single-GPU OOM on 235B
@@ -593,7 +667,7 @@ def run_fsdp2_multimodal_cpt(
         else 141.0
     )
     # Use BF16 params on 80GB H100 for 30B (avoids 61GB/GPU FP32 AdamW tightness); keep FP32 master weights on >=100GB H200/B200
-    master_dtype = torch.bfloat16 if (vram_gb < 100.0 and "30B" in model_name) else torch.float32
+    master_dtype = torch.bfloat16 if ("235B" in model_name or (vram_gb < 100.0 and "30B" in model_name)) else torch.float32
     if rank == 0:
         print(
             f"[fsdp2] Building meta model {model_name} on world_size={world_size} "
@@ -654,7 +728,7 @@ def run_fsdp2_multimodal_cpt(
         if dcp_dir.exists():
             if rank == 0:
                 print(f"[fsdp2] Auto-resuming from DCP checkpoint {dcp_dir} (step={st.get('step', 0)})", flush=True)
-            _load_dcp_checkpoint(model, optimizer, dcp_dir)
+            _load_dcp_checkpoint(model, optimizer, dcp_dir, dcp_pg=dcp_pg)
             start_step = int(st.get("step", 0))
 
     shards = sorted(data_dir.glob("cpt_shard_*.jsonl"))
@@ -761,12 +835,12 @@ def run_fsdp2_multimodal_cpt(
             )
 
         if step % save_every == 0 or step == max_steps:
-            ckpt_path = _save_dcp_checkpoint(model, optimizer, save_dir, step, lm_loss, rank)
+            ckpt_path = _save_dcp_checkpoint(model, optimizer, save_dir, step, lm_loss, rank, dcp_pg=dcp_pg)
             if verify_resume_at and step == verify_resume_at:
                 if rank == 0:
                     print(f"[fsdp2] Verifying DCP checkpoint resume round-trip at step={step} from {ckpt_path}...", flush=True)
                 optimizer.state.clear()
-                _load_dcp_checkpoint(model, optimizer, ckpt_path)
+                _load_dcp_checkpoint(model, optimizer, ckpt_path, dcp_pg=dcp_pg)
                 restored = json.loads(state_file.read_text(encoding="utf-8"))
                 assert int(restored["step"]) == step, f"Expected step {step}, got {restored}"
                 resume_verified = True
