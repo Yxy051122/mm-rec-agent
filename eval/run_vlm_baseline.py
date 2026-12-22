@@ -62,6 +62,7 @@ def run_vllm_offline(
     data_root: Path | None = None,
 ) -> Tuple[Dict[str, Dict[str, Any]], float]:
     import os
+    import shutil
     import torch
     from PIL import Image
 
@@ -74,6 +75,17 @@ def run_vllm_offline(
         os.environ.setdefault("NCCL_ENV_PLUGIN", "none")
         os.environ.setdefault("NCCL_IB_DISABLE", "1")
 
+    # Bolt CUDA runtime containers do not ship /usr/local/cuda/bin/nvcc; disable FlashInfer JIT paths
+    # (e.g. trtllm_mnnvl_allreduce) so vLLM uses precompiled NCCL/CUDA kernels without ninja+nvcc builds.
+    has_nvcc = bool(shutil.which("nvcc") or Path("/usr/local/cuda/bin/nvcc").exists())
+    if not has_nvcc:
+        os.environ.setdefault("VLLM_ALLREDUCE_USE_SYMM_MEM", "0")
+        os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
+        os.environ.setdefault("VLLM_USE_FLASHINFER_MOE_FP16", "0")
+        os.environ.setdefault("VLLM_USE_FLASHINFER_MOE_BF16", "0")
+        os.environ.setdefault("VLLM_USE_FLASHINFER_MOE_FP8", "0")
+        os.environ.setdefault("VLLM_USE_FLASHINFER_MOE_MXFP4_MXFP8", "0")
+
     from vllm import LLM, SamplingParams
 
     llm_kwargs: Dict[str, Any] = dict(
@@ -83,6 +95,7 @@ def run_vllm_offline(
         limit_mm_per_prompt={"image": 12},
         trust_remote_code=True,
         gpu_memory_utilization=0.88,
+        disable_custom_all_reduce=True,
     )
     # Guard 235B BF16 (~470GB / 8 = ~59GB/GPU) against CUDA-graph OOM when placed on 80GB H100 nodes
     if torch.cuda.is_available() and "235b" in model_name.lower():

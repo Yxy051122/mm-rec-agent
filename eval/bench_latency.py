@@ -28,15 +28,30 @@ def percentile(vals: List[float], p: float) -> float:
     return round(s[idx], 2)
 
 
-def bench_vllm(model_path: str, test_rows: List[Dict[str, Any]], tp: int, quantization: str, limit: int = 64) -> Dict[str, Any]:
+def bench_vllm(
+    model_path: str,
+    test_rows: List[Dict[str, Any]],
+    tp: int,
+    quantization: str,
+    limit: int = 64,
+    data_root: Path | None = None,
+) -> Dict[str, Any]:
     from PIL import Image
     import os
+    import shutil
     if not os.environ.get("IRISCTL_ROLE") and not os.environ.get("NCCL_SHIMNET_GUEST_CONFIG_CHECKER_CONFIG_FILE"):
         os.environ.setdefault("NCCL_NET_PLUGIN", "none")
         os.environ.setdefault("NCCL_TUNER_PLUGIN", "none")
         os.environ.setdefault("NCCL_PROFILER_PLUGIN", "none")
         os.environ.setdefault("NCCL_ENV_PLUGIN", "none")
         os.environ.setdefault("NCCL_IB_DISABLE", "1")
+    if not (shutil.which("nvcc") or Path("/usr/local/cuda/bin/nvcc").exists()):
+        os.environ.setdefault("VLLM_ALLREDUCE_USE_SYMM_MEM", "0")
+        os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
+        os.environ.setdefault("VLLM_USE_FLASHINFER_MOE_FP16", "0")
+        os.environ.setdefault("VLLM_USE_FLASHINFER_MOE_BF16", "0")
+        os.environ.setdefault("VLLM_USE_FLASHINFER_MOE_FP8", "0")
+        os.environ.setdefault("VLLM_USE_FLASHINFER_MOE_MXFP4_MXFP8", "0")
     from vllm import LLM, SamplingParams
 
     kwargs: Dict[str, Any] = {
@@ -46,6 +61,7 @@ def bench_vllm(model_path: str, test_rows: List[Dict[str, Any]], tp: int, quanti
         "limit_mm_per_prompt": {"image": 10},
         "trust_remote_code": True,
         "gpu_memory_utilization": 0.88,
+        "disable_custom_all_reduce": True,
     }
     if quantization in ("fp8", "awq"):
         kwargs["quantization"] = quantization
@@ -56,7 +72,7 @@ def bench_vllm(model_path: str, test_rows: List[Dict[str, Any]], tp: int, quanti
     latencies_ms: List[float] = []
     t_total_start = time.perf_counter()
     for row in test_rows[:limit]:
-        imgs = [Image.open(rp).convert("RGB") for rp in (resolve_image_path(p, test_file.parent) for p in row.get("images", [])) if rp.exists()]
+        imgs = [Image.open(rp).convert("RGB") for rp in (resolve_image_path(p, data_root) for p in row.get("images", [])) if rp.exists()]
         text_prompt = (
             f"<|im_start|>system\n{row['prompt'][0]['content']}<|im_end|>\n"
             f"<|im_start|>user\n{row['prompt'][1]['content'].replace('<image>', '<|vision_start|><|image_pad|><|vision_end|>')}<|im_end|>\n"
@@ -110,7 +126,7 @@ def main() -> None:
         res = bench_dry_run(out)
     else:
         rows = [json.loads(ln) for ln in Path(args.test_file).open("r", encoding="utf-8") if ln.strip()]
-        rec = bench_vllm(args.model, rows, tp=args.tp, quantization=args.quantization, limit=args.limit)
+        rec = bench_vllm(args.model, rows, tp=args.tp, quantization=args.quantization, limit=args.limit, data_root=Path(args.test_file).parent)
         res = {"backend": "vllm", "benchmarks": [rec]}
         tag = f"{args.model.replace('/', '_').lower()}_{args.quantization}"
         (out / f"latency_{tag}.json").write_text(json.dumps(res, indent=2), encoding="utf-8")
