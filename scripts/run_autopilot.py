@@ -411,26 +411,40 @@ def query_bolt_state(bolt_bin: str, spec: StageSpec, job_id: str) -> Tuple[Optio
 
 
 def _extract_smart_log_tail(lines: List[str], n_lines: int = 80) -> List[str]:
-    """Keep both the root-cause lines right before torchrun/vLLM shutdown banners AND the final tail."""
-    if len(lines) <= n_lines:
-        return lines
+    """Keep both the root-cause lines right before torchrun/vLLM shutdown banners AND the final tail.
+
+    Filters noisy repetitive `NCCL INFO misc/socket.cc` teardown spam so the real worker exception
+    isn't pushed out of the pre-shutdown window.
+    """
+    filtered = [
+        ln for ln in lines
+        if "NCCL INFO misc/socket.cc:" not in ln
+        and "A new release of apple-bolt is available" not in ln
+        and "To update, run: pip install apple-bolt" not in ln
+        and "To skip this check: bolt --skip-version-check" not in ln
+    ]
+    if not filtered:
+        filtered = lines
+    if len(filtered) <= n_lines:
+        return filtered
     markers = (
         "waiting for worker exit",
+        "all workers exited gracefully",
         "closing signal SIGTERM",
         "ChildFailedError",
         "EngineCore failed to start",
     )
     hit_idx = None
-    for idx in range(len(lines) - 1, -1, -1):
-        if any(m in lines[idx] for m in markers):
+    for idx in range(len(filtered) - 1, -1, -1):
+        if any(m in filtered[idx] for m in markers):
             hit_idx = idx
             break
-    if hit_idx is not None and hit_idx < len(lines) - 25:
-        pre_start = max(0, hit_idx - 40)
-        pre_slice = lines[pre_start : min(len(lines), hit_idx + 10)]
-        post_slice = lines[-30:]
+    if hit_idx is not None and hit_idx < len(filtered) - 25:
+        pre_start = max(0, hit_idx - 45)
+        pre_slice = filtered[pre_start : min(len(filtered), hit_idx + 8)]
+        post_slice = filtered[-27:]
         return pre_slice + ["--- [tail] ---"] + post_slice
-    return lines[-n_lines:]
+    return filtered[-n_lines:]
 
 
 def fetch_bolt_log_tail(bolt_bin: str, spec: StageSpec, job_id: str, n_lines: int = 80) -> List[str]:

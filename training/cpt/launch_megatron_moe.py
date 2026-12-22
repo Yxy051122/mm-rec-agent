@@ -256,6 +256,53 @@ def _reinit_non_persistent_buffers(model: Any, device: Any) -> None:
                 mod.register_buffer("inv_freq", inv_freq.to(dtype=buf.dtype), persistent=False)
 
 
+def _slice_and_orient_tensor(
+    sl_or_tensor: Any,
+    src_shape: Tuple[int, ...],
+    global_shape: Tuple[int, ...],
+    key: str,
+    shard_dim: int | None = None,
+    my_coord: int = 0,
+    mesh_size: int = 1,
+) -> Tuple[Any, bool]:
+    """Slice a safetensors mmap slice (or tensor) along shard_dim and handle trailing-2D transpose (e.g. transformers v5 MoE 3D experts)."""
+    if src_shape == global_shape:
+        needs_transpose = False
+    elif len(src_shape) >= 2 and src_shape[:-2] + (src_shape[-1], src_shape[-2]) == global_shape:
+        needs_transpose = True
+    else:
+        raise RuntimeError(
+            f"Checkpoint shape mismatch for {key}: safetensors={src_shape} vs model={global_shape}"
+        )
+
+    if shard_dim is None:
+        tensor_cpu = sl_or_tensor[:] if hasattr(sl_or_tensor, "get_shape") else sl_or_tensor
+    else:
+        ndim = len(src_shape)
+        dst_dim = shard_dim % ndim
+        if needs_transpose:
+            if dst_dim == ndim - 1:
+                src_dim = ndim - 2
+            elif dst_dim == ndim - 2:
+                src_dim = ndim - 1
+            else:
+                src_dim = dst_dim
+        else:
+            src_dim = dst_dim
+
+        dim_len = src_shape[src_dim]
+        chunk_size = math.ceil(dim_len / mesh_size)
+        start = min(dim_len, my_coord * chunk_size)
+        end = min(dim_len, start + chunk_size)
+        indexer = [slice(None)] * ndim
+        indexer[src_dim] = slice(start, end)
+        tensor_cpu = sl_or_tensor[tuple(indexer)]
+
+    if needs_transpose:
+        tensor_cpu = tensor_cpu.transpose(-1, -2).contiguous()
+    return tensor_cpu, needs_transpose
+
+
 def _load_safetensors_into_fsdp2(model: Any, local_model_dir: Path, rank: int) -> int:
     """Stream HF safetensors shards lazily into each rank's FSDP2 DTensor local slice (<1 GB CPU RAM/rank)."""
     import torch
@@ -276,7 +323,9 @@ def _load_safetensors_into_fsdp2(model: Any, local_model_dir: Path, rank: int) -
 
     named_params = dict(model.named_parameters())
     named_bufs = dict(model.named_buffers())
-    loaded = 0
+    loaded_names: set[str] = set()
+    unexpected_keys: List[str] = []
+    transposed_count = 0
 
     with torch.no_grad():
         for shard_name, keys in shard_to_keys.items():
@@ -287,43 +336,101 @@ def _load_safetensors_into_fsdp2(model: Any, local_model_dir: Path, rank: int) -
                     if target is None:
                         target = named_bufs.get(key)
                     if target is None:
+                        unexpected_keys.append(key)
                         continue
+
+                    global_shape = tuple(target.shape)
+                    sl = sf.get_slice(key)
+                    src_shape = tuple(sl.get_shape())
 
                     if hasattr(target, "_local_tensor") and hasattr(target, "placements"):
                         # FSDP2 DTensor: slice lazily along sharded dim directly from mmap!
                         local_t = target._local_tensor
+                        if local_t.numel() == 0:
+                            loaded_names.add(key)
+                            continue
                         mesh = target.device_mesh
-                        my_coord = mesh.get_local_rank(0)
-                        mesh_size = mesh.size(0)
-                        placements = target.placements
                         shard_dim = None
-                        for pl in placements:
+                        shard_mesh_dim = 0
+                        for m_dim, pl in enumerate(target.placements):
                             if getattr(pl, "dim", None) is not None:
                                 shard_dim = int(pl.dim)
+                                shard_mesh_dim = m_dim
                                 break
-                        if shard_dim is None:
-                            tensor_cpu = sf.get_tensor(key)
-                        else:
-                            sl = sf.get_slice(key)
-                            full_shape = sl.get_shape()
-                            dim_len = full_shape[shard_dim]
-                            chunk_size = math.ceil(dim_len / mesh_size)
-                            start = min(dim_len, my_coord * chunk_size)
-                            end = min(dim_len, start + chunk_size)
-                            indexer = [slice(None)] * len(full_shape)
-                            indexer[shard_dim] = slice(start, end)
-                            tensor_cpu = sl[tuple(indexer)]
+                        my_coord = mesh.get_local_rank(shard_mesh_dim) if shard_dim is not None else 0
+                        mesh_size = mesh.size(shard_mesh_dim) if shard_dim is not None else 1
+                        tensor_cpu, was_transposed = _slice_and_orient_tensor(
+                            sl,
+                            src_shape=src_shape,
+                            global_shape=global_shape,
+                            key=key,
+                            shard_dim=shard_dim,
+                            my_coord=my_coord,
+                            mesh_size=mesh_size,
+                        )
+                        if was_transposed:
+                            transposed_count += 1
                         if local_t.numel() > 0:
+                            if tuple(tensor_cpu.shape) != tuple(local_t.shape):
+                                raise RuntimeError(
+                                    f"Local shard shape mismatch for {key}: got {tuple(tensor_cpu.shape)} "
+                                    f"vs local_t={tuple(local_t.shape)} (src={src_shape}, global={global_shape}, "
+                                    f"shard_dim={shard_dim}, transposed={was_transposed})"
+                                )
                             local_t.copy_(tensor_cpu.to(dtype=local_t.dtype), non_blocking=True)
                     else:
-                        tensor_cpu = sf.get_tensor(key)
+                        tensor_cpu, was_transposed = _slice_and_orient_tensor(
+                            sl,
+                            src_shape=src_shape,
+                            global_shape=global_shape,
+                            key=key,
+                            shard_dim=None,
+                        )
+                        if was_transposed:
+                            transposed_count += 1
                         target.copy_(tensor_cpu.to(dtype=target.dtype), non_blocking=True)
-                    loaded += 1
+                    loaded_names.add(key)
 
-    torch.cuda.synchronize()
+        # Handle tied lm_head.weight when checkpoint omits it (tie_word_embeddings=True)
+        if "lm_head.weight" in named_params and "lm_head.weight" not in loaded_names:
+            for emb_key in (
+                "model.language_model.embed_tokens.weight",
+                "model.embed_tokens.weight",
+                "language_model.model.embed_tokens.weight",
+            ):
+                emb_t = named_params.get(emb_key)
+                if emb_t is not None and emb_key in loaded_names and tuple(emb_t.shape) == tuple(named_params["lm_head.weight"].shape):
+                    dst = named_params["lm_head.weight"]
+                    if hasattr(dst, "_local_tensor") and hasattr(emb_t, "_local_tensor"):
+                        dst._local_tensor.copy_(emb_t._local_tensor.to(dtype=dst._local_tensor.dtype), non_blocking=True)
+                    else:
+                        dst.copy_(emb_t.to(dtype=dst.dtype), non_blocking=True)
+                    loaded_names.add("lm_head.weight")
+                    break
+
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+
+    missing_params = [k for k in named_params if k not in loaded_names]
+    loaded_params = len(named_params) - len(missing_params)
     if rank == 0:
-        print(f"[fsdp2] Lazily loaded {loaded} tensors across {len(shard_to_keys)} safetensor shards.", flush=True)
-    return loaded
+        print(
+            f"[fsdp2] Lazily loaded {loaded_params}/{len(named_params)} params "
+            f"(total_tensors={len(loaded_names)}, transposed={transposed_count}, "
+            f"missing_params={len(missing_params)}, unexpected_keys={len(unexpected_keys)}) "
+            f"across {len(shard_to_keys)} safetensor shards.",
+            flush=True,
+        )
+        if missing_params:
+            print(f"[fsdp2] Sample missing params: {missing_params[:10]}", flush=True)
+        if unexpected_keys:
+            print(f"[fsdp2] Sample unexpected keys: {unexpected_keys[:10]}", flush=True)
+    if named_params and loaded_params < max(1, int(0.8 * len(named_params))):
+        raise RuntimeError(
+            f"Too many missing weights when loading {local_model_dir}: "
+            f"loaded {loaded_params}/{len(named_params)} params. Sample missing: {missing_params[:10]}"
+        )
+    return len(loaded_names)
 
 
 def _prepare_multimodal_batch(
@@ -336,19 +443,26 @@ def _prepare_multimodal_batch(
     """Build real multimodal (image+text) OR text-only inputs with vision-pad tokens masked from labels."""
     from PIL import Image
 
+    max_imgs = 2 if max_seq_len <= 2048 else 4
+    img_side = 560 if max_seq_len <= 2048 else 672
     pil_images: List[Any] = []
-    for raw_p in (doc.get("images") or [])[:4]:
+    for raw_p in (doc.get("images") or [])[:max_imgs]:
         rp = resolve_image_path(str(raw_p), data_root)
         if rp.exists():
             with Image.open(rp) as im:
                 rgb = im.convert("RGB")
-                rgb.thumbnail((672, 672), Image.Resampling.LANCZOS)
+                rgb.thumbnail((img_side, img_side), Image.Resampling.LANCZOS)
                 pil_images.append(rgb)
 
     text = str(doc.get("text", "")).strip()
     is_mm = len(pil_images) > 0
 
     if is_mm:
+        # Trim text conservatively BEFORE processor() instead of passing truncation=True,
+        # which can chop <|image_pad|> tokens and raise image-token mismatch errors in Qwen3-VL.
+        max_text_chars = max(256, (max_seq_len - len(pil_images) * 512) * 3)
+        if len(text) > max_text_chars:
+            text = text[:max_text_chars]
         content: List[Dict[str, Any]] = [{"type": "image", "image": im} for im in pil_images]
         content.append({"type": "text", "text": text})
         messages = [{"role": "user", "content": content}]
@@ -360,8 +474,6 @@ def _prepare_multimodal_batch(
             text=[prompt_str],
             images=pil_images,
             return_tensors="pt",
-            truncation=True,
-            max_length=max_seq_len,
         )
     else:
         enc = processor(
@@ -475,10 +587,26 @@ def run_fsdp2_multimodal_cpt(
     hf_config.use_cache = False
 
     # 2. Zero-OOM Meta-Device Instantiation + Bottom-Up FSDP2 Sharding
+    vram_gb = (
+        torch.cuda.get_device_properties(device).total_memory / (1024 ** 3)
+        if torch.cuda.is_available()
+        else 141.0
+    )
+    # Use BF16 params on 80GB H100 for 30B (avoids 61GB/GPU FP32 AdamW tightness); keep FP32 master weights on >=100GB H200/B200
+    master_dtype = torch.bfloat16 if (vram_gb < 100.0 and "30B" in model_name) else torch.float32
     if rank == 0:
-        print(f"[fsdp2] Building meta model {model_name} on world_size={world_size}...", flush=True)
-    with torch.device("meta"):
-        model = AutoModelForImageTextToText.from_config(hf_config, trust_remote_code=True)
+        print(
+            f"[fsdp2] Building meta model {model_name} on world_size={world_size} "
+            f"(vram={vram_gb:.1f}GB/gpu, master_dtype={master_dtype})...",
+            flush=True,
+        )
+    prev_dtype = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(master_dtype)
+        with torch.device("meta"):
+            model = AutoModelForImageTextToText.from_config(hf_config, trust_remote_code=True)
+    finally:
+        torch.set_default_dtype(prev_dtype)
 
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     mp_policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
@@ -534,6 +662,22 @@ def run_fsdp2_multimodal_cpt(
     if not docs:
         raise RuntimeError(f"No cpt_shard_*.jsonl files found in {data_dir}")
 
+    # Partition into multimodal vs text-only pools so ALL FSDP2 ranks execute the same modality
+    # on every step — prevents NCCL deadlock when some ranks enter model.visual and others skip it.
+    mm_docs = [
+        d for d in docs
+        if any(resolve_image_path(str(p), data_root).exists() for p in (d.get("images") or []))
+    ]
+    txt_docs = [d for d in docs if not d.get("images")]
+    if not mm_docs:
+        raise RuntimeError(f"Zero multimodal docs with valid images found under {data_root}!")
+    if rank == 0:
+        print(
+            f"[fsdp2] Dataset pools: mm_docs={len(mm_docs)}, txt_docs={len(txt_docs)} "
+            f"(synchronized modality schedule across {world_size} ranks)",
+            flush=True,
+        )
+
     model.train()
     history: List[Dict[str, Any]] = []
     mm_batches = 0
@@ -541,13 +685,27 @@ def run_fsdp2_multimodal_cpt(
     resume_verified = False
     t0 = time.perf_counter()
 
+    mm_cursor = 0
+    txt_cursor = 0
+    total_pool = max(1, len(mm_docs) + len(txt_docs))
     for step in range(start_step + 1, max_steps + 1):
         if step > freeze_steps:
             for p in vit_params:
                 p.requires_grad = True
 
-        doc_idx = ((step - 1) * world_size + rank) % len(docs)
-        batch, is_mm = _prepare_multimodal_batch(docs[doc_idx], processor, data_root, device, max_seq_len)
+        use_mm = (
+            (not txt_docs)
+            or (step == 1)
+            or (((step * len(mm_docs)) // total_pool) > (((step - 1) * len(mm_docs)) // total_pool))
+        )
+        if use_mm:
+            doc = mm_docs[(mm_cursor * world_size + rank) % len(mm_docs)]
+            mm_cursor += 1
+        else:
+            doc = txt_docs[(txt_cursor * world_size + rank) % len(txt_docs)]
+            txt_cursor += 1
+
+        batch, is_mm = _prepare_multimodal_batch(doc, processor, data_root, device, max_seq_len)
         if is_mm:
             mm_batches += 1
         else:
@@ -555,24 +713,34 @@ def run_fsdp2_multimodal_cpt(
 
         out = model(**batch)
         loss = out.loss
-        aux_loss_val = float(getattr(out, "aux_loss", 0.0).detach().cpu()) if getattr(out, "aux_loss", None) is not None else 0.0
+        aux_raw = getattr(out, "aux_loss", None)
+        aux_loss_val = (
+            float((aux_raw.full_tensor() if hasattr(aux_raw, "full_tensor") else aux_raw).detach().cpu())
+            if aux_raw is not None
+            else 0.0
+        )
         loss.backward()
 
         grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), float(opt_cfg.get("grad_clip", 1.0)))
         optimizer.step()
         optimizer.zero_grad(set_to_none=True)
 
-        loss_t = loss.detach().float()
+        loss_t = (loss.full_tensor() if hasattr(loss, "full_tensor") else loss).detach().float()
         if dist.is_initialized():
             dist.all_reduce(loss_t, op=dist.ReduceOp.AVG)
         lm_loss = round(float(loss_t.cpu()), 4)
         peak_gb = round(torch.cuda.max_memory_allocated(device) / (1024 ** 3), 2)
+        grad_norm_val = (
+            float((grad_norm.full_tensor() if hasattr(grad_norm, "full_tensor") else grad_norm).detach().cpu())
+            if hasattr(grad_norm, "detach")
+            else float(grad_norm)
+        )
 
         rec = {
             "step": step,
             "lm_loss": lm_loss,
             "moe_aux_loss": round(aux_loss_val, 5),
-            "grad_norm": round(float(grad_norm.detach().cpu()) if hasattr(grad_norm, "detach") else float(grad_norm), 4),
+            "grad_norm": round(grad_norm_val, 4),
             "vit_frozen": step <= freeze_steps,
             "peak_vram_gb": peak_gb,
             "is_multimodal": is_mm,
