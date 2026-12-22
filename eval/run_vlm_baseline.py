@@ -1,8 +1,9 @@
-"""Batch Multimodal VLM Zero-Shot / Checkpoint Evaluator for Qwen3-VL MoE (30B-A3B & 235B-A22B).
+"""Batch Multi-Turn Agentic VLM Evaluator for Qwen3-VL MoE (30B-A3B & 235B-A22B).
 
 Runs either:
   - Offline vLLM multi-GPU engine (`--backend vllm`, tensor parallel TP=4/8 on 8xH100/H200/B200)
-  - OpenAI-compatible SGLang/vLLM HTTP endpoint (`--backend openai --api_base http://...`)
+    with a real batched multi-turn `InMemorySearchSandbox` tool-execution loop (`get_attrs`,
+    `get_reviews`, `filter_by_attr`, `zoom_in` high-res visual inspection).
   - Zero-GPU local mock (`--backend dry_run`) for CI/smoke verification.
 
 Automatically logs summary metrics to Apple Bolt Web UI (`bolt.send_metrics`) when running inside Bolt.
@@ -16,13 +17,19 @@ import json
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from data_pipeline.path_utils import resolve_image_path  # noqa: E402
+from env.listwise_reward import parse_ranked_ids  # noqa: E402
+from env.search_sandbox import (  # noqa: E402
+    TOOL_CALL_RE,
+    CandidateItem,
+    InMemorySearchSandbox,
+)
 from eval.eval_rerank import evaluate_predictions  # noqa: E402
 
 
@@ -53,12 +60,93 @@ def build_multimodal_messages(row: Dict[str, Any], data_root: Path | None = None
     ]
 
 
+def build_sandbox_from_row(row: Dict[str, Any], max_tool_budget: int = 24) -> InMemorySearchSandbox:
+    """Instantiate an in-memory tool sandbox from an evaluation episode row."""
+    gt = row.get("ground_truth", {})
+    item_meta = gt.get("item_metadata", {}) or {}
+    candidate_ids = [str(c) for c in gt.get("candidate_ids", list(item_meta.keys()))]
+
+    items: List[CandidateItem] = []
+    for cid in candidate_ids:
+        meta = item_meta.get(cid, {}) or {}
+        items.append(
+            CandidateItem(
+                item_id=cid,
+                title=str(meta.get("title", "")),
+                price=meta.get("price"),
+                brand=str(meta.get("brand", "")),
+                thumb_path=str(meta.get("thumb_path", "")),
+                hires_path=str(meta.get("hires_path", "")),
+                ocr_text=str(meta.get("ocr_text", "")),
+                attrs=dict(meta.get("attrs", {}) or {}),
+                reviews=list(meta.get("reviews", []) or []),
+            )
+        )
+    return InMemorySearchSandbox(items=items, max_turns=max_tool_budget, thumb_res=336, hires_res=672)
+
+
+def execute_turn_tool_calls(
+    sandbox: InMemorySearchSandbox,
+    assistant_text: str,
+    data_root: Path | None = None,
+    current_images: Optional[List[Any]] = None,
+    max_images: int = 16,
+    max_calls_per_turn: int = 10,
+) -> Tuple[str, int]:
+    """Execute all `<tool_call>{...}</tool_call>` blocks in an assistant turn.
+
+    Returns `(formatted_tool_response_text, num_calls_executed)`.
+    If `zoom_in` returns an image and `current_images` is provided with room under `max_images`,
+    appends the high-res PIL Image to `current_images` and inserts Qwen3-VL vision placeholders.
+    """
+    matches = TOOL_CALL_RE.findall(assistant_text)
+    if not matches:
+        return "", 0
+
+    responses: List[str] = []
+    executed = 0
+    for raw_json in matches[:max_calls_per_turn]:
+        executed += 1
+        try:
+            payload = json.loads(raw_json)
+        except json.JSONDecodeError as exc:
+            responses.append(f"[tool_error] Invalid tool JSON: {exc}")
+            continue
+
+        name = str(payload.get("name", "")).strip()
+        args = payload.get("arguments") or {}
+        if not isinstance(args, dict):
+            responses.append(f"[tool_error] {name}: arguments must be a JSON object")
+            continue
+
+        obs = sandbox.call(name, args)
+        obs_text = obs.text[:600]
+        img_tag = ""
+        if obs.ok and obs.image_path and current_images is not None and len(current_images) < max_images:
+            rp = resolve_image_path(obs.image_path, data_root)
+            if rp.exists():
+                try:
+                    from PIL import Image
+
+                    with Image.open(rp) as im:
+                        rgb = im.convert("RGB")
+                        rgb.thumbnail((672, 672), Image.Resampling.LANCZOS)
+                        current_images.append(rgb)
+                    img_tag = " <|vision_start|><|image_pad|><|vision_end|>"
+                except Exception:
+                    pass
+        responses.append(f"[{name}] {obs_text}{img_tag}")
+
+    return "<tool_response>\n" + "\n".join(responses) + "\n</tool_response>", executed
+
+
 def run_vllm_offline(
     model_name: str,
     test_rows: List[Dict[str, Any]],
     tp: int = 4,
     max_model_len: int = 16384,
     max_tokens: int = 1024,
+    max_turns: int = 4,
     data_root: Path | None = None,
 ) -> Tuple[Dict[str, Dict[str, Any]], float]:
     import os
@@ -95,11 +183,12 @@ def run_vllm_offline(
 
     from vllm import LLM, SamplingParams
 
+    max_images_per_prompt = 16
     llm_kwargs: Dict[str, Any] = dict(
         model=model_name,
         tensor_parallel_size=tp,
         max_model_len=max_model_len,
-        limit_mm_per_prompt={"image": 12},
+        limit_mm_per_prompt={"image": max_images_per_prompt},
         trust_remote_code=True,
         gpu_memory_utilization=0.88,
         disable_custom_all_reduce=True,
@@ -121,34 +210,108 @@ def run_vllm_offline(
     llm = LLM(**llm_kwargs)
     sampling = SamplingParams(temperature=0.0, max_tokens=max_tokens)
 
-    prompts = []
+    # Initialize per-episode multi-turn agent state (336px thumbnails + selective 672px zoom_in)
+    states: List[Dict[str, Any]] = []
     for row in test_rows:
-        imgs = []
+        imgs: List[Any] = []
         for raw_p in row.get("images", []):
             rp = resolve_image_path(raw_p, data_root)
-            if rp.exists():
+            if rp.exists() and len(imgs) < max_images_per_prompt:
                 with Image.open(rp) as im:
                     rgb = im.convert("RGB")
-                    rgb.thumbnail((448, 448), Image.Resampling.LANCZOS)
+                    rgb.thumbnail((336, 336), Image.Resampling.LANCZOS)
                     imgs.append(rgb)
         text_prompt = (
             f"<|im_start|>system\n{row['prompt'][0]['content']}<|im_end|>\n"
             f"<|im_start|>user\n{row['prompt'][1]['content'].replace('<image>', '<|vision_start|><|image_pad|><|vision_end|>')}<|im_end|>\n"
             f"<|im_start|>assistant\n"
         )
-        prompts.append({"prompt": text_prompt, "multi_modal_data": {"image": imgs}})
+        states.append(
+            {
+                "row": row,
+                "prompt": text_prompt,
+                "images": imgs,
+                "sandbox": build_sandbox_from_row(row),
+                "transcript_parts": [],
+                "total_tool_calls": 0,
+                "done": False,
+            }
+        )
 
     t0 = time.perf_counter()
-    outputs = llm.generate(prompts, sampling)
+    for turn in range(max(1, max_turns)):
+        active_indices = [i for i, st in enumerate(states) if not st["done"]]
+        if not active_indices:
+            break
+
+        batch_inputs = [
+            {"prompt": states[i]["prompt"], "multi_modal_data": {"image": states[i]["images"]}}
+            for i in active_indices
+        ]
+        outputs = llm.generate(batch_inputs, sampling)
+
+        finished_this_turn = 0
+        tool_continuations = 0
+        is_last_turn = turn >= max_turns - 1
+        is_penultimate_turn = turn == max_turns - 2
+
+        for idx, out in zip(active_indices, outputs):
+            st = states[idx]
+            text = out.outputs[0].text if out.outputs else ""
+            st["transcript_parts"].append(text)
+            st["prompt"] += f"{text}<|im_end|>\n"
+
+            ranked, ok = parse_ranked_ids(text)
+            if ok and ranked:
+                st["done"] = True
+                finished_this_turn += 1
+                continue
+
+            if is_last_turn:
+                st["done"] = True
+                continue
+
+            tool_resp, n_calls = execute_turn_tool_calls(
+                sandbox=st["sandbox"],
+                assistant_text=text,
+                data_root=data_root,
+                current_images=st["images"],
+                max_images=max_images_per_prompt,
+            )
+            if n_calls > 0:
+                st["total_tool_calls"] += n_calls
+                tool_continuations += 1
+                follow_up = tool_resp
+                if is_penultimate_turn:
+                    follow_up += (
+                        "\nTool budget reached. Do NOT emit any more <tool_call> blocks. "
+                        "Output your final reasoning in <think>...</think> and your complete ordered "
+                        "ranking of ALL candidate IDs in <rank>[\"id1\", \"id2\", ...]</rank>."
+                    )
+                st["prompt"] += f"<|im_start|>user\n{follow_up}<|im_end|>\n<|im_start|>assistant\n"
+            else:
+                st["prompt"] += (
+                    "<|im_start|>user\nPlease now output your complete ordered ranking of ALL candidate IDs "
+                    "inside <rank>[\"id1\", \"id2\", ...]</rank> with no further tool calls.<|im_end|>\n"
+                    "<|im_start|>assistant\n"
+                )
+
+        print(
+            f"[run_vlm_baseline] turn={turn + 1}/{max_turns} active={len(active_indices)} "
+            f"ranked={finished_this_turn} tool_continuations={tool_continuations}",
+            flush=True,
+        )
+
     elapsed_ms = (time.perf_counter() - t0) * 1000.0 / max(1, len(test_rows))
 
     preds: Dict[str, Dict[str, Any]] = {}
-    for row, out in zip(test_rows, outputs):
-        text = out.outputs[0].text if out.outputs else ""
+    for st in states:
+        row = st["row"]
+        full_solution = "\n".join(st["transcript_parts"])
         preds[row["query_id"]] = {
             "query_id": row["query_id"],
-            "solution_str": text,
-            "num_tool_calls": text.count("<tool_call>"),
+            "solution_str": full_solution,
+            "num_tool_calls": st["total_tool_calls"],
         }
     return preds, elapsed_ms
 
@@ -188,6 +351,7 @@ def main() -> None:
     parser.add_argument("--test_file", type=str, required=True)
     parser.add_argument("--backend", choices=["vllm", "dry_run"], default="vllm")
     parser.add_argument("--tp", type=int, default=4)
+    parser.add_argument("--max_turns", type=int, default=4)
     parser.add_argument("--output_dir", type=str, default="results/baselines")
     args = parser.parse_args()
 
@@ -195,7 +359,13 @@ def main() -> None:
     if args.backend == "dry_run":
         preds, avg_ms = run_dry_run(test_rows)
     else:
-        preds, avg_ms = run_vllm_offline(args.model, test_rows, tp=args.tp, data_root=Path(args.test_file).parent)
+        preds, avg_ms = run_vllm_offline(
+            args.model,
+            test_rows,
+            tp=args.tp,
+            max_turns=args.max_turns,
+            data_root=Path(args.test_file).parent,
+        )
 
     summary = evaluate_predictions(test_rows, preds)
     summary["avg_latency_ms"] = round(avg_ms, 2)

@@ -145,6 +145,13 @@ def log_bolt_metrics(metrics: Dict[str, float], step: int, rank: int) -> None:
 
 
 def report_bolt_checkpoint(step: int, rank: int) -> None:
+    """Sync BOLT_CHECKPOINT_DIR to Blobby on rank 0.
+
+    Note: In Apple Bolt `bolt task`, `bolt.checkpoint()` deletes and recreates
+    `BOLT_CHECKPOINT_DIR` after uploading to Blobby. Callers MUST finish any
+    local checkpoint verification BEFORE invoking this, and MUST barrier across
+    all ranks AFTER invoking it.
+    """
     if rank != 0:
         return
     in_batch = bool(os.environ.get("IRISCTL_TASK_POD") or os.environ.get("BOLT_BATCH_JOB_ID"))
@@ -152,17 +159,21 @@ def report_bolt_checkpoint(step: int, rank: int) -> None:
         try:
             import apple_bolt.batch.api as batch
 
+            print(f"[fsdp2] Reporting Bolt Batch progress & checkpoint at step={step}...", flush=True)
             batch.report_progress(float(step))
             batch.checkpoint()
+            print(f"[fsdp2] Bolt Batch checkpoint at step={step} uploaded.", flush=True)
             return
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[fsdp2] Warning: batch.checkpoint() failed ({exc}); trying bolt.checkpoint().", flush=True)
     try:
         import apple_bolt as bolt
 
+        print(f"[fsdp2] Uploading Bolt task checkpoint at step={step} to Blobby...", flush=True)
         bolt.checkpoint()
-    except Exception:
-        pass
+        print(f"[fsdp2] Bolt task checkpoint at step={step} uploaded.", flush=True)
+    except Exception as exc:
+        print(f"[fsdp2] Warning: bolt.checkpoint() skipped/failed ({exc}).", flush=True)
 
 
 def atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
@@ -542,8 +553,10 @@ def _save_dcp_checkpoint(
     step: int,
     lm_loss: float,
     rank: int,
+    local_rank: int = 0,
     dcp_pg: Any = None,
     keep_last: int = 1,
+    upload_to_bolt: bool = True,
 ) -> Path:
     import shutil
     import torch.distributed as dist
@@ -552,14 +565,23 @@ def _save_dcp_checkpoint(
 
     ckpt_path = save_dir / f"dcp_step_{step:06d}"
     ckpt_path.mkdir(parents=True, exist_ok=True)
+    if dist.is_initialized():
+        dist.barrier()
     model_sd, optim_sd = get_state_dict(model, optimizer)
-    save_kwargs: Dict[str, Any] = {"checkpoint_id": str(ckpt_path)}
+    save_kwargs: Dict[str, Any] = {
+        "storage_writer": dcp.FileSystemWriter(str(ckpt_path)),
+    }
     if dcp_pg is not None:
         save_kwargs["process_group"] = dcp_pg
     dcp.save({"model": model_sd, "optimizer": optim_sd}, **save_kwargs)
     if dist.is_initialized():
         dist.barrier()
     if rank == 0:
+        meta_file = ckpt_path / ".metadata"
+        files = sorted(p.name for p in ckpt_path.iterdir()) if ckpt_path.exists() else []
+        if not meta_file.exists():
+            raise RuntimeError(f"DCP save completed at {ckpt_path} but .metadata is missing! Found: {files}")
+        print(f"[fsdp2] DCP saved step={step} -> {ckpt_path} ({len(files)} files, .metadata verified)", flush=True)
         atomic_write_json(
             save_dir / "trainer_state.json",
             {
@@ -569,7 +591,8 @@ def _save_dcp_checkpoint(
                 "world_size": dist.get_world_size() if dist.is_initialized() else 1,
             },
         )
-        # Prune older DCP checkpoints so multi-hundred-GB 30B/235B runs never fill NVMe
+    if local_rank == 0:
+        # Prune older DCP checkpoints on every node so multi-hundred-GB 30B/235B runs never fill NVMe
         old_ckpts = sorted(
             [d for d in save_dir.glob("dcp_step_*") if d.is_dir() and d != ckpt_path],
             key=lambda d: d.name,
@@ -578,7 +601,10 @@ def _save_dcp_checkpoint(
             shutil.rmtree(stale, ignore_errors=True)
     if dist.is_initialized():
         dist.barrier()
-    report_bolt_checkpoint(step, rank)
+    if upload_to_bolt:
+        report_bolt_checkpoint(step, rank)
+        if dist.is_initialized():
+            dist.barrier()
     return ckpt_path
 
 
@@ -592,7 +618,7 @@ def _load_dcp_checkpoint(model: Any, optimizer: Any, ckpt_path: Path, dcp_pg: An
     model_sd, optim_sd = get_state_dict(model, optimizer)
     state = {"model": model_sd, "optimizer": optim_sd}
     load_kwargs: Dict[str, Any] = {
-        "checkpoint_id": str(ckpt_path),
+        "storage_reader": dcp.FileSystemReader(str(ckpt_path)),
         "planner": DefaultLoadPlanner(allow_partial_load=True),
     }
     if dcp_pg is not None:
@@ -719,17 +745,22 @@ def run_fsdp2_multimodal_cpt(
         fused=torch.cuda.is_available(),
     )
 
-    # 4. Auto-resume from existing Bolt DCP checkpoint if preempted
+    # 4. Auto-resume from existing Bolt DCP checkpoint if preempted (coordinated across all nodes via rank 0)
     state_file = save_dir / "trainer_state.json"
-    start_step = 0
-    if state_file.exists():
+    resume_payload: List[Any] = [0, ""]
+    if rank == 0 and state_file.exists():
         st = json.loads(state_file.read_text(encoding="utf-8"))
-        dcp_dir = Path(st.get("latest_dcp_dir", ""))
-        if dcp_dir.exists():
-            if rank == 0:
-                print(f"[fsdp2] Auto-resuming from DCP checkpoint {dcp_dir} (step={st.get('step', 0)})", flush=True)
-            _load_dcp_checkpoint(model, optimizer, dcp_dir, dcp_pg=dcp_pg)
-            start_step = int(st.get("step", 0))
+        cand_dir = Path(st.get("latest_dcp_dir", ""))
+        if cand_dir.exists() and (cand_dir / ".metadata").exists():
+            resume_payload = [int(st.get("step", 0)), str(cand_dir)]
+    if dist.is_initialized():
+        dist.broadcast_object_list(resume_payload, src=0, group=dcp_pg)
+    start_step = int(resume_payload[0])
+    if start_step > 0 and resume_payload[1]:
+        dcp_dir = Path(str(resume_payload[1]))
+        if rank == 0:
+            print(f"[fsdp2] Auto-resuming from DCP checkpoint {dcp_dir} (step={start_step})", flush=True)
+        _load_dcp_checkpoint(model, optimizer, dcp_dir, dcp_pg=dcp_pg)
 
     shards = sorted(data_dir.glob("cpt_shard_*.jsonl"))
     docs = [json.loads(ln) for p in shards for ln in p.open("r", encoding="utf-8") if ln.strip()]
@@ -835,17 +866,34 @@ def run_fsdp2_multimodal_cpt(
             )
 
         if step % save_every == 0 or step == max_steps:
-            ckpt_path = _save_dcp_checkpoint(model, optimizer, save_dir, step, lm_loss, rank, dcp_pg=dcp_pg)
-            if verify_resume_at and step == verify_resume_at:
+            do_verify = bool(verify_resume_at and step == verify_resume_at)
+            ckpt_path = _save_dcp_checkpoint(
+                model,
+                optimizer,
+                save_dir,
+                step,
+                lm_loss,
+                rank,
+                local_rank=local_rank,
+                dcp_pg=dcp_pg,
+                upload_to_bolt=not do_verify,
+            )
+            if do_verify:
                 if rank == 0:
                     print(f"[fsdp2] Verifying DCP checkpoint resume round-trip at step={step} from {ckpt_path}...", flush=True)
                 optimizer.state.clear()
                 _load_dcp_checkpoint(model, optimizer, ckpt_path, dcp_pg=dcp_pg)
-                restored = json.loads(state_file.read_text(encoding="utf-8"))
-                assert int(restored["step"]) == step, f"Expected step {step}, got {restored}"
-                resume_verified = True
                 if rank == 0:
+                    restored = json.loads(state_file.read_text(encoding="utf-8"))
+                    assert int(restored["step"]) == step, f"Expected step {step}, got {restored}"
                     print(f"[fsdp2] DCP resume round-trip VERIFIED at step={step}!", flush=True)
+                resume_verified = True
+                if dist.is_initialized():
+                    dist.barrier()
+                # Upload to Bolt Blobby AFTER local round-trip verification (bolt.checkpoint() clears local dir)
+                report_bolt_checkpoint(step, rank)
+                if dist.is_initialized():
+                    dist.barrier()
 
     # Confirm real multimodal batches were processed across the cluster
     mm_count_t = torch.tensor([mm_batches], device=device, dtype=torch.long)
