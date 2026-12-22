@@ -4,9 +4,13 @@ name: "mm-rec-agent-03b-cpt-235b-h200"
 project_id: apple_spot
 clusters:
   - kube_v2_us_central_2a
+  - aws_5
+  - aws_10
+  - aws_9
+  - gcp_6
 roles:
   - name: worker
-    setup_command: "bash scripts/setup_gpu_bolt.sh"
+    setup_command: "INSTALL_VLLM=0 bash scripts/setup_gpu_bolt.sh"
     command: "bash scripts/stages/03b_cpt_235b.sh"
     processes_per_node: 8
     docker_image: docker.apple.com/bolt/cuda:12.6.1-20260723.1-efa1.48.0-2026.11.03-1
@@ -14,7 +18,11 @@ roles:
       - MASTER_PORT
     scheduling_options:
       priority: 2
-      instance_type: ["h200-gen1"]
+      instance_type:
+        - "h200-gen1"
+        - "p5e.48xlarge"
+        - "p6-b200.48xlarge"
+        - "a4-highgpu-8g"
     resources:
       instance_size: 8gpu
       instances: 8

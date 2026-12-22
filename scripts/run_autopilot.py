@@ -273,9 +273,11 @@ def render_config_with_env(
     raw = config_path.read_text(encoding="utf-8")
 
     # 1. Profile suffix in Bolt job name + shorter smoke timeout
+    # Multi-node 64-GPU Spot `bolt batch` needs a longer provisioning window (12h) than single-node `bolt task` (3h).
     if profile == "smoke":
+        smoke_timeout = '"12h"' if spec.primitive == "batch" else '"3h"'
         raw = re.sub(r'^(name:\s*")([^"]+)(")', r'\1\2-smoke\3', raw, count=1, flags=re.M)
-        raw = re.sub(r'^(\s*timeout:\s*)"?(?:5d|48h|36h|24h|12h)"?', r'\1"3h"', raw, flags=re.M)
+        raw = re.sub(r'^(\s*timeout:\s*)"?(?:5d|48h|36h|24h|12h)"?', rf'\1{smoke_timeout}', raw, flags=re.M)
 
     # 2. Optional custom/official prebuilt GPU Docker image override via env var BOLT_GPU_IMAGE
     gpu_image_override = os.environ.get("BOLT_GPU_IMAGE", "").strip()
@@ -290,12 +292,17 @@ def render_config_with_env(
     if kv_prefix:
         raw = raw.replace('command: "bash scripts/stages/', f'command: "{kv_prefix} bash scripts/stages/', 1)
 
-    # 4. Persistent container environment_variables (/mnt NVMe HF cache + hf_transfer + optional HF_TOKEN)
+    # 4. Persistent container environment_variables (/mnt NVMe HF cache + Xet + single-node NCCL shim guard + optional HF_TOKEN)
     env_block_items = [
         ("HF_HOME", "/mnt/hf-cache"),
         ("HUGGINGFACE_HUB_CACHE", "/mnt/hf-cache/hub"),
         ("HF_XET_HIGH_PERFORMANCE", "1"),
     ]
+    if spec.primitive == "task" and spec.is_gpu:
+        # Single-node 8-GPU tasks communicate over intra-node NVLink/SHM; bypass GCP's external
+        # config_checker_shim (`guest_config_checker.cc -> 3`) which requires multi-node RDMA config files.
+        env_block_items.append(("NCCL_NET_PLUGIN", "none"))
+        env_block_items.append(("NCCL_IB_DISABLE", "1"))
     hf_token = _resolve_hf_token()
     if hf_token:
         env_block_items.append(("HF_TOKEN", hf_token))
@@ -400,12 +407,84 @@ def query_bolt_state(bolt_bin: str, spec: StageSpec, job_id: str) -> Tuple[Optio
         return None, {}, f"JSON parse error from bolt show: {exc}"
 
 
+def _extract_smart_log_tail(lines: List[str], n_lines: int = 80) -> List[str]:
+    """Keep both the root-cause lines right before torchrun/vLLM shutdown banners AND the final tail."""
+    if len(lines) <= n_lines:
+        return lines
+    markers = (
+        "waiting for worker exit",
+        "closing signal SIGTERM",
+        "ChildFailedError",
+        "EngineCore failed to start",
+    )
+    hit_idx = None
+    for idx in range(len(lines) - 1, -1, -1):
+        if any(m in lines[idx] for m in markers):
+            hit_idx = idx
+            break
+    if hit_idx is not None and hit_idx < len(lines) - 25:
+        pre_start = max(0, hit_idx - 40)
+        pre_slice = lines[pre_start : min(len(lines), hit_idx + 10)]
+        post_slice = lines[-30:]
+        return pre_slice + ["--- [tail] ---"] + post_slice
+    return lines[-n_lines:]
+
+
 def fetch_bolt_log_tail(bolt_bin: str, spec: StageSpec, job_id: str, n_lines: int = 80) -> List[str]:
-    cmd = [bolt_bin, spec.primitive, "logs", job_id]
     try:
+        if spec.primitive == "batch":
+            out_lines: List[str] = []
+            tl = subprocess.run(
+                [bolt_bin, "batch", "timeline", job_id],
+                env=bolt_env(),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            tl_lines = [ln for ln in (tl.stdout or "").splitlines() if ln.strip() and "apple-bolt is available" not in ln and "To update," not in ln and "To skip" not in ln]
+            if tl_lines:
+                out_lines.append("=== bolt batch timeline ===")
+                out_lines.extend(tl_lines[:20])
+
+            lst = subprocess.run(
+                [bolt_bin, "batch", "logs", job_id, "--list"],
+                env=bolt_env(),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            log_paths = [
+                ln.strip().lstrip("- ").strip()
+                for ln in (lst.stdout or "").splitlines()
+                if ln.strip().startswith("- ")
+            ]
+            chosen = next((p for p in log_paths if "worker" in p and "console" in p), None)
+            if not chosen:
+                chosen = next((p for p in log_paths if "worker" in p), None)
+            if not chosen:
+                chosen = next((p for p in log_paths if p.endswith("console")), None)
+            if not chosen and log_paths:
+                chosen = log_paths[0]
+            if chosen:
+                lp = subprocess.run(
+                    [bolt_bin, "batch", "logs", job_id, "--path", chosen, "--no-follow", "--tail", str(n_lines)],
+                    env=bolt_env(),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=45,
+                )
+                body = ((lp.stdout or "") + "\n" + (lp.stderr or "")).strip().splitlines()
+                out_lines.append(f"=== bolt batch logs --path {chosen} ===")
+                out_lines.extend(_extract_smart_log_tail(body, n_lines=max(40, n_lines - len(out_lines))))
+            return out_lines[-max(n_lines, 90):] if out_lines else ["(no batch logs returned)"]
+
+        cmd = [bolt_bin, spec.primitive, "logs", job_id]
         proc = subprocess.run(cmd, env=bolt_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=45)
         lines = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip().splitlines()
-        return lines[-n_lines:] if lines else ["(no container logs returned)"]
+        return _extract_smart_log_tail(lines, n_lines=n_lines) if lines else ["(no container logs returned)"]
     except Exception as exc:
         return [f"(could not fetch logs: {exc})"]
 

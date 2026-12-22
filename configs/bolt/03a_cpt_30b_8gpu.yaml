@@ -1,11 +1,11 @@
 name: "mm-rec-agent-03a-cpt-30b"
 project_id: apple_spot
 priority: 2
-setup_command: "bash scripts/setup_gpu_bolt.sh"
+setup_command: "INSTALL_VLLM=0 bash scripts/setup_gpu_bolt.sh"
 command: "bash scripts/stages/03a_cpt_30b.sh"
 resources:
   task_type: 8gpu
   disk_gb: 2000
   docker_image: docker.apple.com/bolt/cuda:12.6.1-20260723.1-efa1.48.0-2026.11.03-1
-  cluster: ["kube_v2_us_central_2a", "aws_10", "gcp_5"]
+  cluster: ["kube_v2_us_central_2a", "aws_5", "aws_10", "aws_9", "gcp_6", "gcp_5"]
   timeout: 36h

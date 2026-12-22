@@ -29,7 +29,8 @@ def main() -> None:
         test_path = data_dir / "rl_test.jsonl"
         test_rows = [json.loads(line) for line in test_path.open("r", encoding="utf-8")]
         assert len(test_rows) == 10, f"Expected 10 test rows, got {len(test_rows)}"
-        assert Path(test_rows[0]["images"][0]).exists(), "Packed 224px JPEG thumbnail missing"
+        from data_pipeline.path_utils import resolve_image_path
+        assert resolve_image_path(test_rows[0]["images"][0], data_dir).exists(), "Packed 224px JPEG thumbnail missing"
 
         # 2. Test InMemorySearchSandbox & dynamic visual token savings
         ep0 = test_rows[0]
@@ -51,7 +52,7 @@ def main() -> None:
         sb = InMemorySearchSandbox(items=items, max_turns=4)
         obs1 = sb.execute_raw(f'<tool_call>{{"name": "zoom_in", "arguments": {{"item_id": "{items[0].item_id}"}}}}</tool_call>')
         obs2 = sb.execute_raw(f'<tool_call>{{"name": "get_reviews", "arguments": {{"item_id": "{items[0].item_id}", "aspect": "slim"}}}}</tool_call>')
-        assert obs1 and obs1.ok and obs1.image_path and Path(obs1.image_path).exists(), "zoom_in failed"
+        assert obs1 and obs1.ok and obs1.image_path and resolve_image_path(obs1.image_path, data_dir).exists(), "zoom_in failed"
         assert obs2 and obs2.ok, "get_reviews failed"
         actual_tok, static_tok, savings = sb.visual_token_savings_vs_static_hires()
         assert savings > 0.5, f"Expected >50% visual token savings, got {savings:.2%}"

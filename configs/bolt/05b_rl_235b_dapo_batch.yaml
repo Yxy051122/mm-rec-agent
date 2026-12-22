@@ -4,6 +4,10 @@ name: "mm-rec-agent-05b-rl-235b-dapo"
 project_id: apple_spot
 clusters:
   - kube_v2_us_central_2a
+  - aws_5
+  - aws_10
+  - aws_9
+  - gcp_6
 roles:
   - name: worker
     setup_command: "bash scripts/setup_rl_bolt.sh"
@@ -14,7 +18,11 @@ roles:
       - MASTER_PORT
     scheduling_options:
       priority: 2
-      instance_type: ["h200-gen1"]
+      instance_type:
+        - "h200-gen1"
+        - "p5e.48xlarge"
+        - "p6-b200.48xlarge"
+        - "a4-highgpu-8g"
     resources:
       instance_size: 8gpu
       instances: 8

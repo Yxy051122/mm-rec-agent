@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Single-node intra-host NVLink/SHM: bypass external GCP config_checker_shim (which fails without multi-node config file)
+if [[ -z "${NCCL_SHIMNET_GUEST_CONFIG_CHECKER_CONFIG_FILE:-}" ]]; then
+  export NCCL_NET_PLUGIN="${NCCL_NET_PLUGIN:-none}"
+  export NCCL_IB_DISABLE="${NCCL_IB_DISABLE:-1}"
+fi
+
 : "${DATA_TASK_ID:?DATA_TASK_ID is required}"
 python3 scripts/stage_bolt_data.py --task_id "${DATA_TASK_ID}" --src data_v1 --dst /mnt/data
 

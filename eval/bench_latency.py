@@ -30,6 +30,10 @@ def percentile(vals: List[float], p: float) -> float:
 
 def bench_vllm(model_path: str, test_rows: List[Dict[str, Any]], tp: int, quantization: str, limit: int = 64) -> Dict[str, Any]:
     from PIL import Image
+    import os
+    if not os.environ.get("IRISCTL_ROLE") and not os.environ.get("NCCL_SHIMNET_GUEST_CONFIG_CHECKER_CONFIG_FILE"):
+        os.environ.setdefault("NCCL_NET_PLUGIN", "none")
+        os.environ.setdefault("NCCL_IB_DISABLE", "1")
     from vllm import LLM, SamplingParams
 
     kwargs: Dict[str, Any] = {

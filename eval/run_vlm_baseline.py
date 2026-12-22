@@ -61,10 +61,19 @@ def run_vllm_offline(
     max_tokens: int = 1024,
     data_root: Path | None = None,
 ) -> Tuple[Dict[str, Dict[str, Any]], float]:
+    import os
+    import torch
     from PIL import Image
+
+    # Single-node vLLM TP runs over intra-host NVLink/SHM; bypass external GCP nccl-shim
+    # (config_checker_shim returns error 3 when NCCL_SHIMNET_GUEST_CONFIG_CHECKER_CONFIG_FILE is unset).
+    if not os.environ.get("IRISCTL_ROLE") and not os.environ.get("NCCL_SHIMNET_GUEST_CONFIG_CHECKER_CONFIG_FILE"):
+        os.environ.setdefault("NCCL_NET_PLUGIN", "none")
+        os.environ.setdefault("NCCL_IB_DISABLE", "1")
+
     from vllm import LLM, SamplingParams
 
-    llm = LLM(
+    llm_kwargs: Dict[str, Any] = dict(
         model=model_name,
         tensor_parallel_size=tp,
         max_model_len=max_model_len,
@@ -72,6 +81,21 @@ def run_vllm_offline(
         trust_remote_code=True,
         gpu_memory_utilization=0.88,
     )
+    # Guard 235B BF16 (~470GB / 8 = ~59GB/GPU) against CUDA-graph OOM when placed on 80GB H100 nodes
+    if torch.cuda.is_available() and "235b" in model_name.lower():
+        vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+        if vram_gb < 100.0:
+            llm_kwargs["enforce_eager"] = True
+            llm_kwargs["max_model_len"] = min(max_model_len, 8192)
+            llm_kwargs["gpu_memory_utilization"] = 0.92
+            llm_kwargs["max_num_seqs"] = 16
+            print(
+                f"[run_vlm_baseline] Detected {vram_gb:.1f} GB/GPU for 235B; "
+                f"enabling enforce_eager=True, max_model_len={llm_kwargs['max_model_len']}, max_num_seqs=16",
+                flush=True,
+            )
+
+    llm = LLM(**llm_kwargs)
     sampling = SamplingParams(temperature=0.0, max_tokens=max_tokens)
 
     prompts = []
