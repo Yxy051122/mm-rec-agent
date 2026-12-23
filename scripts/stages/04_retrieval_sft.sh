@@ -35,4 +35,4 @@ python3 training/retrieval/train_retrieval_alignment.py   --train_file /mnt/data
 
 python3 training/sft/generate_coldstart_trajectories.py   --train_file /mnt/data/rl_train.jsonl   --output_file /mnt/sft/coldstart_trajectories.jsonl   --min_ndcg 0.85   --max_samples "${MAX_SFT_SAMPLES}"
 
-python3 training/sft/train_coldstart_sft.py   --sft_file /mnt/sft/coldstart_trajectories.jsonl   --model Qwen/Qwen3-VL-30B-A3B-Instruct   --output_dir "${BOLT_ARTIFACT_DIR}/sft_30b"   --epochs "${SFT_EPOCHS}"   --max_steps "${SFT_MAX_STEPS}"
+python3 training/sft/train_coldstart_sft.py   --sft_file /mnt/sft/coldstart_trajectories.jsonl   --data_root /mnt/data   --model Qwen/Qwen3-VL-30B-A3B-Instruct   --output_dir "${BOLT_ARTIFACT_DIR}/sft_30b"   --epochs "${SFT_EPOCHS}"   --max_steps "${SFT_MAX_STEPS}"

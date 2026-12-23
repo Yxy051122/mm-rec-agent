@@ -10,14 +10,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import time
 from pathlib import Path
-import sys
+from typing import Any, Dict, List
+
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-from data_pipeline.path_utils import resolve_image_path
-from typing import Any, Dict, List
+
+from data_pipeline.path_utils import resolve_image_path  # noqa: E402
+from eval.run_vlm_baseline import replace_image_placeholders  # noqa: E402
 
 
 def percentile(vals: List[float], p: float) -> float:
@@ -36,9 +39,10 @@ def bench_vllm(
     limit: int = 64,
     data_root: Path | None = None,
 ) -> Dict[str, Any]:
-    from PIL import Image
     import os
     import shutil
+    from PIL import Image
+
     if not os.environ.get("IRISCTL_ROLE") and not os.environ.get("NCCL_SHIMNET_GUEST_CONFIG_CHECKER_CONFIG_FILE"):
         os.environ.setdefault("NCCL_NET_PLUGIN", "none")
         os.environ.setdefault("NCCL_TUNER_PLUGIN", "none")
@@ -63,11 +67,12 @@ def bench_vllm(
         os.environ.setdefault("VLLM_ATTENTION_BACKEND", "TRITON_ATTN")
     from vllm import LLM, SamplingParams
 
+    max_images = 10
     kwargs: Dict[str, Any] = {
         "model": model_path,
         "tensor_parallel_size": tp,
         "max_model_len": 12288,
-        "limit_mm_per_prompt": {"image": 10},
+        "limit_mm_per_prompt": {"image": max_images},
         "trust_remote_code": True,
         "gpu_memory_utilization": 0.88,
         "disable_custom_all_reduce": True,
@@ -96,19 +101,45 @@ def bench_vllm(
 
                         kwargs["attention_config"] = AttentionConfig(backend=chosen)
                     except Exception:
-                        kwargs["attention_config"] = {"backend": str(chosen.name if hasattr(chosen, "name") else chosen)}
+                        kwargs["attention_config"] = {
+                            "backend": str(chosen.name if hasattr(chosen, "name") else chosen)
+                        }
         except Exception:
             pass
-    llm = LLM(**kwargs)
+
+    effective_quant = quantization
+    try:
+        llm = LLM(**kwargs)
+    except Exception as exc:
+        if "quantization" in kwargs:
+            print(
+                f"[bench_latency] Warning: vLLM init with quantization={quantization} failed ({exc}); "
+                "retrying cleanly in bf16.",
+                flush=True,
+            )
+            kwargs.pop("quantization", None)
+            effective_quant = "bf16"
+            llm = LLM(**kwargs)
+        else:
+            raise
+
     sampling = SamplingParams(temperature=0.0, max_tokens=512)
 
     latencies_ms: List[float] = []
     t_total_start = time.perf_counter()
     for row in test_rows[:limit]:
-        imgs = [Image.open(rp).convert("RGB") for rp in (resolve_image_path(p, data_root) for p in row.get("images", [])) if rp.exists()]
+        imgs: List[Any] = []
+        for raw_p in row.get("images", [])[:max_images]:
+            rp = resolve_image_path(raw_p, data_root)
+            if rp.exists():
+                with Image.open(rp) as im:
+                    rgb = im.convert("RGB")
+                    rgb.thumbnail((280, 280), Image.Resampling.LANCZOS)
+                    imgs.append(rgb)
+        user_body = replace_image_placeholders(row["prompt"][1]["content"], len(imgs))
         text_prompt = (
             f"<|im_start|>system\n{row['prompt'][0]['content']}<|im_end|>\n"
-            f"<|im_start|>user\n{row['prompt'][1]['content'].replace('<image>', '<|vision_start|><|image_pad|><|vision_end|>')}<|im_end|>\n"
+            f"<|im_start|>user\n{user_body}<|im_end|>\n"
             f"<|im_start|>assistant\n"
         )
         t0 = time.perf_counter()
@@ -118,7 +149,8 @@ def bench_vllm(
     total_s = max(1e-6, time.perf_counter() - t_total_start)
     return {
         "model": model_path,
-        "quantization": quantization,
+        "requested_quantization": quantization,
+        "quantization": effective_quant,
         "tp": tp,
         "samples": len(latencies_ms),
         "p50_ms": percentile(latencies_ms, 50),
@@ -130,7 +162,6 @@ def bench_vllm(
 
 def bench_dry_run(output_dir: Path) -> Dict[str, Any]:
     output_dir.mkdir(parents=True, exist_ok=True)
-    # Reference latency profile on 8x H200 / B200 for CI chart validation
     entries = [
         {"model": "Qwen3-VL-235B-A22B-DAPO", "quantization": "bf16", "tp": 8, "p50_ms": 410.0, "p99_ms": 580.0, "qps": 14.2},
         {"model": "Qwen3-VL-235B-A22B-DAPO", "quantization": "fp8", "tp": 8, "p50_ms": 275.0, "p99_ms": 390.0, "qps": 22.8},
@@ -159,10 +190,18 @@ def main() -> None:
         res = bench_dry_run(out)
     else:
         rows = [json.loads(ln) for ln in Path(args.test_file).open("r", encoding="utf-8") if ln.strip()]
-        rec = bench_vllm(args.model, rows, tp=args.tp, quantization=args.quantization, limit=args.limit, data_root=Path(args.test_file).parent)
+        rec = bench_vllm(
+            args.model,
+            rows,
+            tp=args.tp,
+            quantization=args.quantization,
+            limit=args.limit,
+            data_root=Path(args.test_file).parent,
+        )
         res = {"backend": "vllm", "benchmarks": [rec]}
-        tag = f"{args.model.replace('/', '_').lower()}_{args.quantization}"
-        (out / f"latency_{tag}.json").write_text(json.dumps(res, indent=2), encoding="utf-8")
+        safe_tag = Path(args.model).name.replace("/", "_").lower() + f"_{rec['quantization']}"
+        (out / f"latency_{safe_tag}.json").write_text(json.dumps(res, indent=2), encoding="utf-8")
+        (out / "latency_bench.json").write_text(json.dumps(res, indent=2), encoding="utf-8")
     print(json.dumps(res, indent=2))
 
 

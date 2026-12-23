@@ -59,7 +59,7 @@ else
   python3 -c "import torch, torchvision" 2>/dev/null || pip_install_cu128 torch torchvision
 fi
 
-python3 -c "import transformers, accelerate, safetensors, qwen_vl_utils" 2>/dev/null || pip_install "transformers>=4.51.0" accelerate safetensors qwen-vl-utils
+python3 -c "import transformers, accelerate, safetensors, qwen_vl_utils, sentencepiece, google.protobuf" 2>/dev/null || pip_install "transformers>=4.51.0" accelerate safetensors qwen-vl-utils sentencepiece protobuf
 
 python3 - <<'PYCHECK'
 import torch

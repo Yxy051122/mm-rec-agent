@@ -103,7 +103,7 @@ PIPELINE: List[StageSpec] = [
         depends_on=["01_data_prep", "03a_cpt_30b"],
         git_tag="v0.3-sft-retrieval",
         commit_msg="results(v0.3): publish Stage 2 SigLIP retrieval alignment & cold-start SFT metrics",
-        compact_artifacts=("retrieval", "sft_30b/sft_metrics.json"),
+        compact_artifacts=("retrieval/retrieval_train_metrics.json", "sft_30b/sft_metrics.json"),
     ),
     StageSpec(
         stage_id="05a_rl_30b",

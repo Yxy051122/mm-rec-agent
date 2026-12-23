@@ -31,7 +31,11 @@ pip_install() {
 }
 
 python3 -c "import ray, verl" 2>/dev/null || pip_install "ray[default]" verl
-python3 -c "import sglang" 2>/dev/null || pip_install sglang || echo "[setup_rl_bolt] sglang unavailable; verl will auto-select vllm rollout."
+if command -v nvcc >/dev/null 2>&1 || [[ -x /usr/local/cuda/bin/nvcc ]]; then
+  python3 -c "import sglang" 2>/dev/null || pip_install sglang || echo "[setup_rl_bolt] sglang unavailable; verl will auto-select vllm rollout."
+else
+  echo "[setup_rl_bolt] nvcc absent in Bolt runtime image; skipping sglang so verl uses precompiled vllm + TRITON_ATTN rollout."
+fi
 
 python3 - <<'PYCHECK'
 import importlib

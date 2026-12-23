@@ -25,10 +25,10 @@ if [[ "${ACTOR_STRATEGY}" == "auto" ]]; then
   fi
 fi
 
-# Auto-detect Rollout Engine (`sglang` if importable else `vllm`)
+# Auto-detect Rollout Engine (`sglang` only when nvcc exists AND sglang is importable; else `vllm`)
 ROLLOUT_NAME="${VERL_ROLLOUT_NAME:-auto}"
 if [[ "${ROLLOUT_NAME}" == "auto" ]]; then
-  if python3 -c "import sglang" 2>/dev/null; then
+  if (command -v nvcc >/dev/null 2>&1 || [[ -x /usr/local/cuda/bin/nvcc ]]) && python3 -c "import sglang" 2>/dev/null; then
     ROLLOUT_NAME="sglang"
   else
     ROLLOUT_NAME="vllm"
