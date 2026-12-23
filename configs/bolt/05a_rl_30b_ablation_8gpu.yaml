@@ -7,5 +7,5 @@ resources:
   task_type: 8gpu
   disk_gb: 2000
   docker_image: docker.apple.com/bolt/cuda:12.6.1-20260723.1-efa1.48.0-2026.11.03-1
-  cluster: ["kube_v2_us_central_2a", "aws_5", "aws_10", "aws_9", "gcp_6", "gcp_5"]
+  cluster: ["kube_v2_us_central_2a", "aws_5", "aws_4", "aws_10", "aws_9", "gcp_6", "gcp_5", "gcp_4"]
   timeout: 48h

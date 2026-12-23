@@ -5,9 +5,12 @@ project_id: apple_spot
 clusters:
   - kube_v2_us_central_2a
   - aws_5
+  - aws_4
   - aws_10
   - aws_9
   - gcp_6
+  - gcp_5
+  - gcp_4
 roles:
   - name: worker
     setup_command: "INSTALL_VLLM=0 bash scripts/setup_gpu_bolt.sh"
@@ -21,8 +24,10 @@ roles:
       instance_type:
         - "h200-gen1"
         - "p5e.48xlarge"
+        - "p5.48xlarge"
         - "p6-b200.48xlarge"
         - "a4-highgpu-8g"
+        - "a3-megagpu-8g"
     resources:
       instance_size: 8gpu
       instances: 8
