@@ -19,9 +19,11 @@ PYTHON_BIN="${BOLT_PYTHON:-/Users/xiaoyayi/dev/bolt-cli/venv-new/bin/python3}"
 LABEL="com.xiaoyayi.mm-rec-agent.autopilot"
 PLIST_DIR="${HOME}/Library/LaunchAgents"
 PLIST_PATH="${PLIST_DIR}/${LABEL}.plist"
-LOG_PATH="${REPO_DIR}/autopilot_${PROFILE}.log"
+# Keep launchd WorkingDirectory and stdout/stderr outside ~/Documents to avoid macOS xpcproxy TCC EX_CONFIG (78) after reboot
+LOG_DIR="${HOME}/Library/Logs/mm-rec-agent"
+LOG_PATH="${LOG_DIR}/autopilot_${PROFILE}.log"
 
-mkdir -p "${PLIST_DIR}"
+mkdir -p "${PLIST_DIR}" "${LOG_DIR}"
 
 # Build optional env dict entries (preserves BOLT_GPU_IMAGE, BOLT_HF_SECRET_NAME, ALERT_WEBHOOK_URL, HF_TOKEN)
 EXTRA_ENV=""
@@ -46,7 +48,7 @@ cat > "${PLIST_PATH}" <<EOF
   <key>Label</key>
   <string>${LABEL}</string>
   <key>WorkingDirectory</key>
-  <string>${REPO_DIR}</string>
+  <string>${HOME}</string>
   <key>ProgramArguments</key>
   <array>
     <string>${PYTHON_BIN}</string>
