@@ -70,6 +70,13 @@ else
   MAX_PROMPT_LEN=8192
 fi
 
+# Only enable wandb logger when WANDB_API_KEY is configured (prevents unattended crash)
+if [[ -n "${WANDB_API_KEY:-}" ]]; then
+  TRAINER_LOGGER='["console","wandb"]'
+else
+  TRAINER_LOGGER='["console"]'
+fi
+
 STRATEGY_ARGS=()
 if [[ "${ACTOR_STRATEGY}" == "megatron" ]]; then
   STRATEGY_ARGS+=(
@@ -115,6 +122,7 @@ python3 -m verl.trainer.main_ppo \
   actor_rollout_ref.rollout.enable_chunked_prefill=True \
   custom_reward_function.path="${REWARD_PATH}" \
   custom_reward_function.name=compute_score \
+  trainer.logger="${TRAINER_LOGGER}" \
   trainer.project_name=mm_rec_agent_moe \
   trainer.experiment_name=qwen3_vl_235b_a22b_dapo \
   trainer.default_local_dir="${CKPT_DIR}" \

@@ -30,7 +30,8 @@ pip_install() {
   fi
 }
 
-python3 -c "import ray, verl" 2>/dev/null || pip_install "ray[default]" verl
+python3 -c "import ray, verl, transfer_queue, zmq, msgspec, einops, cachetools" 2>/dev/null || \
+  pip_install "ray[default]" verl "TransferQueue>=0.1.12" "tensordict==0.10.0" pyzmq msgspec einops cachetools fastapi uvicorn nvtx mathruler
 if command -v nvcc >/dev/null 2>&1 || [[ -x /usr/local/cuda/bin/nvcc ]]; then
   python3 -c "import sglang" 2>/dev/null || pip_install sglang || echo "[setup_rl_bolt] sglang unavailable; verl will auto-select vllm rollout."
 else
@@ -50,6 +51,7 @@ print("[setup_rl_bolt] Stack check:", {
     "transformers": has("transformers"),
     "ray": has("ray"),
     "verl": has("verl"),
+    "transfer_queue": has("transfer_queue"),
     "vllm": has("vllm"),
     "sglang": has("sglang"),
     "megatron.core": has("megatron.core"),

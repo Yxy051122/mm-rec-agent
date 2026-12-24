@@ -55,6 +55,24 @@ else
   EXTRA_TRAINER_ARGS=()
 fi
 
+# Auto-adapt hybrid-engine memory settings for 80GB H100 vs 141GB+ H200/B200 nodes
+GPU_VRAM_MIB="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n 1 | tr -dc '0-9' || true)"
+GPU_VRAM_MIB="${GPU_VRAM_MIB:-140000}"
+if [[ "${GPU_VRAM_MIB}" -lt 100000 ]]; then
+  FSDP_OFFLOAD=True
+  ROLLOUT_GPU_MEM=0.60
+else
+  FSDP_OFFLOAD=False
+  ROLLOUT_GPU_MEM=0.75
+fi
+
+# Only enable wandb logger when WANDB_API_KEY is configured (prevents unattended crash)
+if [[ -n "${WANDB_API_KEY:-}" ]]; then
+  TRAINER_LOGGER='["console","wandb"]'
+else
+  TRAINER_LOGGER='["console"]'
+fi
+
 STRATEGY_ARGS=()
 if [[ "${ACTOR_STRATEGY}" == "megatron" ]]; then
   STRATEGY_ARGS+=(
@@ -66,12 +84,12 @@ if [[ "${ACTOR_STRATEGY}" == "megatron" ]]; then
 else
   STRATEGY_ARGS+=(
     actor_rollout_ref.actor.strategy=fsdp2
-    actor_rollout_ref.actor.fsdp_config.param_offload=False
-    actor_rollout_ref.actor.fsdp_config.optimizer_offload=False
+    "actor_rollout_ref.actor.fsdp_config.param_offload=${FSDP_OFFLOAD}"
+    "actor_rollout_ref.actor.fsdp_config.optimizer_offload=${FSDP_OFFLOAD}"
   )
 fi
 
-echo "[verl] exp=qwen3_vl_30b_a3b_dapo profile=${PROFILE} strategy=${ACTOR_STRATEGY} rollout=${ROLLOUT_NAME} nnodes=${NNODES}x${GPUS_PER_NODE} ckpt=${CKPT_DIR}"
+echo "[verl] exp=qwen3_vl_30b_a3b_dapo profile=${PROFILE} strategy=${ACTOR_STRATEGY} rollout=${ROLLOUT_NAME} vram_mib=${GPU_VRAM_MIB} offload=${FSDP_OFFLOAD} rollout_mem=${ROLLOUT_GPU_MEM} nnodes=${NNODES}x${GPUS_PER_NODE} ckpt=${CKPT_DIR}"
 
 python3 -m verl.trainer.main_ppo \
   algorithm.adv_estimator=grpo \
@@ -95,10 +113,11 @@ python3 -m verl.trainer.main_ppo \
   actor_rollout_ref.rollout.tensor_model_parallel_size=4 \
   actor_rollout_ref.rollout.n="${ROLLOUT_N}" \
   actor_rollout_ref.rollout.temperature=1.0 \
-  actor_rollout_ref.rollout.gpu_memory_utilization=0.75 \
+  actor_rollout_ref.rollout.gpu_memory_utilization="${ROLLOUT_GPU_MEM}" \
   actor_rollout_ref.rollout.enable_chunked_prefill=True \
   custom_reward_function.path="${REWARD_PATH}" \
   custom_reward_function.name=compute_score \
+  trainer.logger="${TRAINER_LOGGER}" \
   trainer.project_name=mm_rec_agent_moe \
   trainer.experiment_name=qwen3_vl_30b_a3b_dapo \
   trainer.default_local_dir="${CKPT_DIR}" \
