@@ -219,10 +219,11 @@ def compute_score_detailed(
 
 
 def compute_score(
-    data_source: str,
+    data_source: Any,
     solution_str: str,
     ground_truth: Any,
     extra_info: Optional[Dict[str, Any]] = None,
+    **kwargs: Any,
 ) -> float:
     """Entry point matching `verl` custom_reward_function.name=compute_score."""
     if isinstance(ground_truth, str):

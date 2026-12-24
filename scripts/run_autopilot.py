@@ -276,7 +276,7 @@ def render_config_with_env(
     # Multi-node 64-GPU Spot `bolt batch` needs a longer provisioning window (12h) than single-node `bolt task` (3h).
     if profile == "smoke":
         smoke_timeout = '"12h"' if spec.primitive == "batch" else '"3h"'
-        raw = re.sub(r'^(name:\s*")([^"]+)(")', r'\1\2-smoke\3', raw, count=1, flags=re.M)
+        raw = re.sub(r'^(name:\s*)"?([^"\n]+?)"?$', r'\1"\2-smoke"', raw, count=1, flags=re.M)
         raw = re.sub(r'^(\s*timeout:\s*)"?(?:5d|48h|36h|24h|12h)"?', rf'\1{smoke_timeout}', raw, flags=re.M)
 
     # 2. Optional custom/official prebuilt GPU Docker image override via env var BOLT_GPU_IMAGE
@@ -290,7 +290,15 @@ def render_config_with_env(
         full_env["ENV_WHEELHOUSE_TASK_ID"] = os.environ["ENV_WHEELHOUSE_TASK_ID"].strip()
     kv_prefix = " ".join(f"{k}={v}" for k, v in full_env.items() if v)
     if kv_prefix:
-        raw = raw.replace('command: "bash scripts/stages/', f'command: "{kv_prefix} bash scripts/stages/', 1)
+        raw, n_sub = re.subn(
+            r'^(\s*command:\s*)"?(bash scripts/stages/[^"\n]+?)"?$',
+            rf'\1"{kv_prefix} \2"',
+            raw,
+            count=1,
+            flags=re.M,
+        )
+        if n_sub != 1:
+            raise RuntimeError(f"Failed to inject env prefix into command in {spec.config_rel}")
 
     # 4. Persistent container environment_variables (/mnt NVMe HF cache + Xet + single-node NCCL shim guard + optional HF_TOKEN)
     env_block_items = [
