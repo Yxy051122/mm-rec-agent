@@ -59,10 +59,14 @@ fi
 GPU_VRAM_MIB="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n 1 | tr -dc '0-9' || true)"
 GPU_VRAM_MIB="${GPU_VRAM_MIB:-140000}"
 if [[ "${GPU_VRAM_MIB}" -lt 100000 ]]; then
-  FSDP_OFFLOAD=True
+  # BF16 sharded 30B params use only ~7.5GB/GPU on 8 GPUs; keep params on GPU and offload only BF16 optimizer
+  # so host CPU RAM stays ~260GB / 614GB instead of hitting Ray's 95% host OOM killer.
+  FSDP_PARAM_OFFLOAD=False
+  FSDP_OPT_OFFLOAD=True
   ROLLOUT_GPU_MEM=0.60
 else
-  FSDP_OFFLOAD=False
+  FSDP_PARAM_OFFLOAD=False
+  FSDP_OPT_OFFLOAD=False
   ROLLOUT_GPU_MEM=0.75
 fi
 
@@ -93,12 +97,15 @@ if [[ "${ACTOR_STRATEGY}" == "megatron" ]]; then
 else
   STRATEGY_ARGS+=(
     actor_rollout_ref.actor.strategy=fsdp2
-    "actor_rollout_ref.actor.fsdp_config.param_offload=${FSDP_OFFLOAD}"
-    "actor_rollout_ref.actor.fsdp_config.optimizer_offload=${FSDP_OFFLOAD}"
+    actor_rollout_ref.actor.fsdp_config.model_dtype=bf16
+    "actor_rollout_ref.actor.fsdp_config.param_offload=${FSDP_PARAM_OFFLOAD}"
+    "actor_rollout_ref.actor.fsdp_config.optimizer_offload=${FSDP_OPT_OFFLOAD}"
+    actor_rollout_ref.ref.fsdp_config.model_dtype=bf16
+    actor_rollout_ref.ref.fsdp_config.param_offload=True
   )
 fi
 
-echo "[verl] exp=qwen3_vl_30b_a3b_grpo_baseline profile=${PROFILE} strategy=${ACTOR_STRATEGY} rollout=${ROLLOUT_NAME} attn=${ATTN_IMPL} rmpad=${USE_REMOVE_PADDING} vram_mib=${GPU_VRAM_MIB} offload=${FSDP_OFFLOAD} rollout_mem=${ROLLOUT_GPU_MEM} nnodes=${NNODES}x${GPUS_PER_NODE} ckpt=${CKPT_DIR}"
+echo "[verl] exp=qwen3_vl_30b_a3b_grpo_baseline profile=${PROFILE} strategy=${ACTOR_STRATEGY} rollout=${ROLLOUT_NAME} attn=${ATTN_IMPL} rmpad=${USE_REMOVE_PADDING} vram_mib=${GPU_VRAM_MIB} param_offload=${FSDP_PARAM_OFFLOAD} opt_offload=${FSDP_OPT_OFFLOAD} rollout_mem=${ROLLOUT_GPU_MEM} nnodes=${NNODES}x${GPUS_PER_NODE} ckpt=${CKPT_DIR}"
 
 python3 -m verl.trainer.main_ppo \
   algorithm.adv_estimator=grpo \
@@ -112,9 +119,12 @@ python3 -m verl.trainer.main_ppo \
   actor_rollout_ref.model.path="${MODEL_PATH}" \
   +actor_rollout_ref.model.override_config.attn_implementation="${ATTN_IMPL}" \
   actor_rollout_ref.model.use_remove_padding="${USE_REMOVE_PADDING}" \
+  actor_rollout_ref.model.enable_gradient_checkpointing=True \
   "${STRATEGY_ARGS[@]}" \
   actor_rollout_ref.actor.optim.lr=1e-6 \
   actor_rollout_ref.actor.ppo_mini_batch_size="${MINI_BS}" \
+  actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1 \
+  actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=2 \
   actor_rollout_ref.actor.loss_agg_mode=seq-mean-token-mean \
   actor_rollout_ref.actor.clip_ratio_low=0.20 \
   actor_rollout_ref.actor.clip_ratio_high=0.20 \
@@ -127,6 +137,7 @@ python3 -m verl.trainer.main_ppo \
   actor_rollout_ref.rollout.temperature=1.0 \
   actor_rollout_ref.rollout.gpu_memory_utilization="${ROLLOUT_GPU_MEM}" \
   actor_rollout_ref.rollout.enable_chunked_prefill=True \
+  actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=2 \
   reward.custom_reward_function.path="${REWARD_PATH}" \
   reward.custom_reward_function.name=compute_score \
   trainer.logger="${TRAINER_LOGGER}" \

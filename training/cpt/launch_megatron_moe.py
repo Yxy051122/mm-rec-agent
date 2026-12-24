@@ -154,13 +154,17 @@ def log_bolt_metrics(metrics: Dict[str, float], step: int, rank: int) -> None:
         pass
 
 
-def report_bolt_checkpoint(step: int, rank: int) -> None:
-    """Sync BOLT_CHECKPOINT_DIR to Blobby on rank 0.
+def report_bolt_checkpoint(step: int, rank: int, sync_batch_checkpoint: bool = True) -> None:
+    """Sync BOLT_CHECKPOINT_DIR to Blobby on rank 0 (and report Bolt Batch progress).
 
     Note: In Apple Bolt `bolt task`, `bolt.checkpoint()` deletes and recreates
     `BOLT_CHECKPOINT_DIR` after uploading to Blobby. Callers MUST finish any
     local checkpoint verification BEFORE invoking this, and MUST barrier across
     all ranks AFTER invoking it.
+    In multi-node `bolt batch` with node-local NVMe (`IRISCTL_CHECKPOINT_DIR`),
+    `batch.checkpoint()` only uploads Node 0's local directory (1/N of FSDP2 shards),
+    so pass `sync_batch_checkpoint=False` to report progress without wasting minutes
+    uploading incomplete per-node shards.
     """
     if rank != 0:
         return
@@ -169,13 +173,16 @@ def report_bolt_checkpoint(step: int, rank: int) -> None:
         try:
             import apple_bolt.batch.api as batch
 
-            print(f"[fsdp2] Reporting Bolt Batch progress & checkpoint at step={step}...", flush=True)
             batch.report_progress(float(step))
-            batch.checkpoint()
-            print(f"[fsdp2] Bolt Batch checkpoint at step={step} uploaded.", flush=True)
+            if sync_batch_checkpoint:
+                print(f"[fsdp2] Reporting Bolt Batch progress & checkpoint at step={step}...", flush=True)
+                batch.checkpoint()
+                print(f"[fsdp2] Bolt Batch checkpoint at step={step} uploaded.", flush=True)
+            else:
+                print(f"[fsdp2] Reported Bolt Batch progress at step={step} (node-local NVMe shards kept on workers).", flush=True)
             return
         except Exception as exc:
-            print(f"[fsdp2] Warning: batch.checkpoint() failed ({exc}); trying bolt.checkpoint().", flush=True)
+            print(f"[fsdp2] Warning: batch progress/checkpoint failed ({exc}); trying bolt.checkpoint().", flush=True)
     try:
         import apple_bolt as bolt
 
@@ -568,6 +575,124 @@ def _ensure_adamw_state_initialized(optimizer: Any) -> None:
             }
 
 
+def _is_shared_filesystem(save_dir: Path, rank: int, world_size: int, dcp_pg: Any = None) -> bool:
+    """Detect whether all ranks share a single POSIX filesystem at `save_dir` (e.g. single-node or NFS)
+    versus node-local NVMe across multiple pods (e.g. Bolt Batch `IRISCTL_CHECKPOINT_DIR`)."""
+    import torch.distributed as dist
+
+    if not dist.is_initialized() or world_size <= 1:
+        return True
+    probe = save_dir / ".fs_shared_probe"
+    if rank == 0:
+        save_dir.mkdir(parents=True, exist_ok=True)
+        probe.write_text("shared", encoding="utf-8")
+    _cpu_barrier(dcp_pg)
+    flags: List[bool] = [False] * world_size
+    dist.all_gather_object(flags, probe.exists(), group=dcp_pg)
+    _cpu_barrier(dcp_pg)
+    if rank == 0:
+        try:
+            probe.unlink(missing_ok=True)
+        except OSError:
+            pass
+    _cpu_barrier(dcp_pg)
+    return all(flags)
+
+
+def _local_shard_file(ckpt_path: Path, rank: int, world_size: int) -> Path:
+    return ckpt_path / f"fsdp2_rank_{rank:04d}_of_{world_size:04d}.pt"
+
+
+def _save_local_fsdp2_shard(model: Any, optimizer: Any, ckpt_path: Path, rank: int, world_size: int) -> Path:
+    """Save this rank's exact FSDP2 local DTensor shards + optimizer state to node-local NVMe.
+
+    Completely avoids PyTorch DCP's cross-node shared-FS requirement (`.metadata` and deduplicated
+    replicated tensors stored in `__0_0.distcp`) when each Bolt Batch node has isolated local NVMe.
+    """
+    import torch
+
+    params_sd: Dict[str, Any] = {}
+    param_to_name: Dict[Any, str] = {}
+    for name, param in model.named_parameters():
+        param_to_name[param] = name
+        local_t = param.to_local() if hasattr(param, "to_local") else param
+        params_sd[name] = local_t.detach().cpu()
+
+    buffers_sd: Dict[str, Any] = {}
+    for name, buf in model.named_buffers():
+        local_b = buf.to_local() if hasattr(buf, "to_local") else buf
+        buffers_sd[name] = local_b.detach().cpu()
+
+    optim_sd: Dict[str, Dict[str, Any]] = {}
+    for param, st in optimizer.state.items():
+        pname = param_to_name.get(param)
+        if pname is None:
+            continue
+        entry: Dict[str, Any] = {}
+        for k, v in st.items():
+            if torch.is_tensor(v):
+                lv = v.to_local() if hasattr(v, "to_local") else v
+                entry[k] = lv.detach().cpu()
+            else:
+                entry[k] = v
+        optim_sd[pname] = entry
+
+    shard_path = _local_shard_file(ckpt_path, rank, world_size)
+    tmp_path = shard_path.with_suffix(".pt.tmp")
+    torch.save(
+        {
+            "world_size": world_size,
+            "rank": rank,
+            "params": params_sd,
+            "buffers": buffers_sd,
+            "optim": optim_sd,
+        },
+        tmp_path,
+    )
+    os.replace(tmp_path, shard_path)
+    del params_sd, buffers_sd, optim_sd
+    return shard_path
+
+
+def _load_local_fsdp2_shard(model: Any, optimizer: Any, ckpt_path: Path, rank: int, world_size: int) -> None:
+    """Restore this rank's exact FSDP2 local DTensor shards + optimizer state from node-local NVMe."""
+    import torch
+
+    shard_path = _local_shard_file(ckpt_path, rank, world_size)
+    if not shard_path.exists():
+        raise FileNotFoundError(f"Rank {rank}: missing local FSDP2 shard {shard_path}")
+    ckpt = torch.load(shard_path, map_location="cpu", weights_only=False)
+    if int(ckpt.get("world_size", -1)) != world_size or int(ckpt.get("rank", -1)) != rank:
+        raise RuntimeError(
+            f"FSDP2 local shard mismatch: expected rank={rank}/{world_size}, got {ckpt.get('rank')}/{ckpt.get('world_size')}"
+        )
+
+    _ensure_adamw_state_initialized(optimizer)
+    params_sd = ckpt["params"]
+    buffers_sd = ckpt.get("buffers", {})
+    optim_sd = ckpt.get("optim", {})
+
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if name in params_sd:
+                dst = param.to_local() if hasattr(param, "to_local") else param
+                dst.copy_(params_sd[name].to(device=dst.device, dtype=dst.dtype))
+        for name, buf in model.named_buffers():
+            if name in buffers_sd:
+                dst = buf.to_local() if hasattr(buf, "to_local") else buf
+                dst.copy_(buffers_sd[name].to(device=dst.device, dtype=dst.dtype))
+        for name, param in model.named_parameters():
+            if name in optim_sd and param in optimizer.state:
+                for k, v in optim_sd[name].items():
+                    if k in optimizer.state[param] and torch.is_tensor(optimizer.state[param][k]) and torch.is_tensor(v):
+                        dst = optimizer.state[param][k]
+                        dst_local = dst.to_local() if hasattr(dst, "to_local") else dst
+                        dst_local.copy_(v.to(device=dst_local.device, dtype=dst_local.dtype))
+                    else:
+                        optimizer.state[param][k] = v
+    del ckpt
+
+
 def _save_dcp_checkpoint(
     model: Any,
     optimizer: Any,
@@ -579,61 +704,89 @@ def _save_dcp_checkpoint(
     dcp_pg: Any = None,
     keep_last: int = 1,
     upload_to_bolt: bool = True,
+    is_shared_fs: bool = True,
 ) -> Path:
     import shutil
     import torch.distributed as dist
     import torch.distributed.checkpoint as dcp
     from torch.distributed.checkpoint.state_dict import get_state_dict
 
+    world_size = dist.get_world_size() if dist.is_initialized() else 1
     ckpt_path = save_dir / f"dcp_step_{step:06d}"
     ckpt_path.mkdir(parents=True, exist_ok=True)
-    if dist.is_initialized():
-        dist.barrier()
-    model_sd, optim_sd = get_state_dict(model, optimizer)
-    save_kwargs: Dict[str, Any] = {
-        "storage_writer": dcp.FileSystemWriter(str(ckpt_path)),
+    _cpu_barrier(dcp_pg)
+
+    if is_shared_fs:
+        ckpt_format = "dcp"
+        model_sd, optim_sd = get_state_dict(model, optimizer)
+        save_kwargs: Dict[str, Any] = {
+            "storage_writer": dcp.FileSystemWriter(str(ckpt_path)),
+        }
+        if dcp_pg is not None:
+            save_kwargs["process_group"] = dcp_pg
+        dcp.save({"model": model_sd, "optimizer": optim_sd}, **save_kwargs)
+        _cpu_barrier(dcp_pg)
+        if rank == 0:
+            meta_file = ckpt_path / ".metadata"
+            files = sorted(p.name for p in ckpt_path.iterdir()) if ckpt_path.exists() else []
+            if not meta_file.exists():
+                raise RuntimeError(f"DCP save completed at {ckpt_path} but .metadata is missing! Found: {files}")
+            print(f"[fsdp2] DCP saved step={step} -> {ckpt_path} ({len(files)} files, .metadata verified)", flush=True)
+    else:
+        ckpt_format = "fsdp2_local_shards"
+        _save_local_fsdp2_shard(model, optimizer, ckpt_path, rank, world_size)
+        _cpu_barrier(dcp_pg)
+        if rank == 0:
+            files = sorted(p.name for p in ckpt_path.iterdir()) if ckpt_path.exists() else []
+            print(
+                f"[fsdp2] Node-local FSDP2 shards saved step={step} -> {ckpt_path} "
+                f"({len(files)} local files on node 0 across world_size={world_size})",
+                flush=True,
+            )
+
+    state_payload = {
+        "step": step,
+        "lm_loss": lm_loss,
+        "latest_dcp_dir": str(ckpt_path),
+        "checkpoint_format": ckpt_format,
+        "world_size": world_size,
     }
-    if dcp_pg is not None:
-        save_kwargs["process_group"] = dcp_pg
-    dcp.save({"model": model_sd, "optimizer": optim_sd}, **save_kwargs)
-    if dist.is_initialized():
-        dist.barrier()
-    if rank == 0:
-        meta_file = ckpt_path / ".metadata"
-        files = sorted(p.name for p in ckpt_path.iterdir()) if ckpt_path.exists() else []
-        if not meta_file.exists():
-            raise RuntimeError(f"DCP save completed at {ckpt_path} but .metadata is missing! Found: {files}")
-        print(f"[fsdp2] DCP saved step={step} -> {ckpt_path} ({len(files)} files, .metadata verified)", flush=True)
-        atomic_write_json(
-            save_dir / "trainer_state.json",
-            {
-                "step": step,
-                "lm_loss": lm_loss,
-                "latest_dcp_dir": str(ckpt_path),
-                "world_size": dist.get_world_size() if dist.is_initialized() else 1,
-            },
-        )
     if local_rank == 0:
-        # Prune older DCP checkpoints on every node so multi-hundred-GB 30B/235B runs never fill NVMe
+        atomic_write_json(save_dir / "trainer_state.json", state_payload)
+        # Prune older checkpoints on every node so multi-hundred-GB 30B/235B runs never fill NVMe
         old_ckpts = sorted(
             [d for d in save_dir.glob("dcp_step_*") if d.is_dir() and d != ckpt_path],
             key=lambda d: d.name,
         )
         for stale in old_ckpts[: max(0, len(old_ckpts) - max(0, keep_last - 1))]:
             shutil.rmtree(stale, ignore_errors=True)
-    if dist.is_initialized():
-        dist.barrier()
+    _cpu_barrier(dcp_pg)
     if upload_to_bolt:
-        report_bolt_checkpoint(step, rank)
+        report_bolt_checkpoint(step, rank, sync_batch_checkpoint=is_shared_fs)
         _cpu_barrier(dcp_pg)
     return ckpt_path
 
 
-def _load_dcp_checkpoint(model: Any, optimizer: Any, ckpt_path: Path, dcp_pg: Any = None) -> None:
+def _load_dcp_checkpoint(
+    model: Any,
+    optimizer: Any,
+    ckpt_path: Path,
+    rank: int = 0,
+    world_size: int = 1,
+    dcp_pg: Any = None,
+    ckpt_format: str = "dcp",
+) -> None:
     import torch.distributed as dist
     import torch.distributed.checkpoint as dcp
     from torch.distributed.checkpoint.default_planner import DefaultLoadPlanner
     from torch.distributed.checkpoint.state_dict import StateDictOptions, get_state_dict, set_state_dict
+
+    if ckpt_format == "fsdp2_local_shards" or (
+        not (ckpt_path / ".metadata").exists() and _local_shard_file(ckpt_path, rank, world_size).exists()
+    ):
+        _load_local_fsdp2_shard(model, optimizer, ckpt_path, rank, world_size)
+        _cpu_barrier(dcp_pg)
+        return
 
     _ensure_adamw_state_initialized(optimizer)
     model_sd, optim_sd = get_state_dict(model, optimizer)
@@ -652,8 +805,7 @@ def _load_dcp_checkpoint(model: Any, optimizer: Any, ckpt_path: Path, dcp_pg: An
         optim_state_dict=state["optimizer"],
         options=StateDictOptions(strict=False),
     )
-    if dist.is_initialized():
-        dist.barrier()
+    _cpu_barrier(dcp_pg)
 
 
 def run_fsdp2_multimodal_cpt(
@@ -767,22 +919,59 @@ def run_fsdp2_multimodal_cpt(
         fused=torch.cuda.is_available(),
     )
 
-    # 4. Auto-resume from existing Bolt DCP checkpoint if preempted (coordinated across all nodes via rank 0)
+    # 4. Detect shared POSIX FS vs node-local NVMe, then auto-resume only when ALL ranks hold valid shards
+    is_shared_fs = _is_shared_filesystem(save_dir, rank, world_size, dcp_pg=dcp_pg)
+    if rank == 0:
+        print(
+            f"[fsdp2] Checkpoint storage at {save_dir}: "
+            f"{'shared POSIX FS (PyTorch DCP)' if is_shared_fs else 'node-local NVMe (per-rank FSDP2 shards)'}",
+            flush=True,
+        )
     state_file = save_dir / "trainer_state.json"
-    resume_payload: List[Any] = [0, ""]
+    resume_payload: List[Any] = [0, "", "dcp"]
     if rank == 0 and state_file.exists():
         st = json.loads(state_file.read_text(encoding="utf-8"))
         cand_dir = Path(st.get("latest_dcp_dir", ""))
-        if cand_dir.exists() and (cand_dir / ".metadata").exists():
-            resume_payload = [int(st.get("step", 0)), str(cand_dir)]
+        cand_fmt = str(st.get("checkpoint_format", "dcp" if is_shared_fs else "fsdp2_local_shards"))
+        if cand_dir.exists():
+            resume_payload = [int(st.get("step", 0)), str(cand_dir), cand_fmt]
     if dist.is_initialized():
         dist.broadcast_object_list(resume_payload, src=0, group=dcp_pg)
-    start_step = int(resume_payload[0])
-    if start_step > 0 and resume_payload[1]:
+    start_step = 0
+    if int(resume_payload[0]) > 0 and resume_payload[1]:
         dcp_dir = Path(str(resume_payload[1]))
-        if rank == 0:
-            print(f"[fsdp2] Auto-resuming from DCP checkpoint {dcp_dir} (step={start_step})", flush=True)
-        _load_dcp_checkpoint(model, optimizer, dcp_dir, dcp_pg=dcp_pg)
+        cand_fmt = str(resume_payload[2])
+        if cand_fmt == "fsdp2_local_shards":
+            has_local = _local_shard_file(dcp_dir, rank, world_size).exists()
+        else:
+            has_local = (dcp_dir / ".metadata").exists() and any(dcp_dir.glob(f"__{rank}_*.distcp"))
+        if dist.is_initialized():
+            ready_flags: List[bool] = [False] * world_size
+            dist.all_gather_object(ready_flags, has_local, group=dcp_pg)
+            all_ready = all(ready_flags)
+        else:
+            all_ready = has_local
+        if all_ready:
+            start_step = int(resume_payload[0])
+            if rank == 0:
+                print(
+                    f"[fsdp2] Auto-resuming from {cand_fmt} checkpoint {dcp_dir} (step={start_step})",
+                    flush=True,
+                )
+            _load_dcp_checkpoint(
+                model,
+                optimizer,
+                dcp_dir,
+                rank=rank,
+                world_size=world_size,
+                dcp_pg=dcp_pg,
+                ckpt_format=cand_fmt,
+            )
+        elif rank == 0:
+            print(
+                f"[fsdp2] Skipping incomplete {cand_fmt} checkpoint {dcp_dir} on fresh nodes; starting from step 1.",
+                flush=True,
+            )
 
     shards = sorted(data_dir.glob("cpt_shard_*.jsonl"))
     docs = [json.loads(ln) for p in shards for ln in p.open("r", encoding="utf-8") if ln.strip()]
@@ -889,6 +1078,7 @@ def run_fsdp2_multimodal_cpt(
 
         if step % save_every == 0 or step == max_steps:
             do_verify = bool(verify_resume_at and step == verify_resume_at)
+            ckpt_fmt = "dcp" if is_shared_fs else "fsdp2_local_shards"
             ckpt_path = _save_dcp_checkpoint(
                 model,
                 optimizer,
@@ -899,21 +1089,32 @@ def run_fsdp2_multimodal_cpt(
                 local_rank=local_rank,
                 dcp_pg=dcp_pg,
                 upload_to_bolt=not do_verify,
+                is_shared_fs=is_shared_fs,
             )
             if do_verify:
                 if rank == 0:
-                    print(f"[fsdp2] Verifying DCP checkpoint resume round-trip at step={step} from {ckpt_path}...", flush=True)
+                    print(
+                        f"[fsdp2] Verifying {ckpt_fmt} checkpoint resume round-trip at step={step} from {ckpt_path}...",
+                        flush=True,
+                    )
                 optimizer.state.clear()
-                _load_dcp_checkpoint(model, optimizer, ckpt_path, dcp_pg=dcp_pg)
+                _load_dcp_checkpoint(
+                    model,
+                    optimizer,
+                    ckpt_path,
+                    rank=rank,
+                    world_size=world_size,
+                    dcp_pg=dcp_pg,
+                    ckpt_format=ckpt_fmt,
+                )
                 if rank == 0:
                     restored = json.loads(state_file.read_text(encoding="utf-8"))
                     assert int(restored["step"]) == step, f"Expected step {step}, got {restored}"
-                    print(f"[fsdp2] DCP resume round-trip VERIFIED at step={step}!", flush=True)
+                    print(f"[fsdp2] Checkpoint ({ckpt_fmt}) resume round-trip VERIFIED at step={step}!", flush=True)
                 resume_verified = True
-                if dist.is_initialized():
-                    dist.barrier()
-                # Upload to Bolt Blobby AFTER local round-trip verification (bolt.checkpoint() clears local dir)
-                report_bolt_checkpoint(step, rank)
+                _cpu_barrier(dcp_pg)
+                # Upload to Bolt Blobby / report progress AFTER local round-trip verification
+                report_bolt_checkpoint(step, rank, sync_batch_checkpoint=is_shared_fs)
                 _cpu_barrier(dcp_pg)
 
     # Confirm real multimodal batches were processed across the cluster
