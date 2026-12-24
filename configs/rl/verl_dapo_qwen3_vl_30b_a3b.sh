@@ -73,6 +73,15 @@ else
   TRAINER_LOGGER='["console"]'
 fi
 
+# Auto-select attention backend (`flash_attention_2` when flash_attn is installed; else PyTorch native `sdpa`)
+if python3 -c "import flash_attn" 2>/dev/null; then
+  ATTN_IMPL="flash_attention_2"
+  USE_REMOVE_PADDING="True"
+else
+  ATTN_IMPL="sdpa"
+  USE_REMOVE_PADDING="False"
+fi
+
 STRATEGY_ARGS=()
 if [[ "${ACTOR_STRATEGY}" == "megatron" ]]; then
   STRATEGY_ARGS+=(
@@ -89,7 +98,7 @@ else
   )
 fi
 
-echo "[verl] exp=qwen3_vl_30b_a3b_dapo profile=${PROFILE} strategy=${ACTOR_STRATEGY} rollout=${ROLLOUT_NAME} vram_mib=${GPU_VRAM_MIB} offload=${FSDP_OFFLOAD} rollout_mem=${ROLLOUT_GPU_MEM} nnodes=${NNODES}x${GPUS_PER_NODE} ckpt=${CKPT_DIR}"
+echo "[verl] exp=qwen3_vl_30b_a3b_dapo profile=${PROFILE} strategy=${ACTOR_STRATEGY} rollout=${ROLLOUT_NAME} attn=${ATTN_IMPL} rmpad=${USE_REMOVE_PADDING} vram_mib=${GPU_VRAM_MIB} offload=${FSDP_OFFLOAD} rollout_mem=${ROLLOUT_GPU_MEM} nnodes=${NNODES}x${GPUS_PER_NODE} ckpt=${CKPT_DIR}"
 
 python3 -m verl.trainer.main_ppo \
   algorithm.adv_estimator=grpo \
@@ -101,6 +110,8 @@ python3 -m verl.trainer.main_ppo \
   data.max_response_length="${MAX_RESP}" \
   data.filter_overlong_prompts=True \
   actor_rollout_ref.model.path="${MODEL_PATH}" \
+  +actor_rollout_ref.model.override_config.attn_implementation="${ATTN_IMPL}" \
+  actor_rollout_ref.model.use_remove_padding="${USE_REMOVE_PADDING}" \
   "${STRATEGY_ARGS[@]}" \
   actor_rollout_ref.actor.optim.lr=1e-6 \
   actor_rollout_ref.actor.ppo_mini_batch_size="${MINI_BS}" \

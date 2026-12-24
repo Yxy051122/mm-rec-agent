@@ -3,7 +3,8 @@ schema: batch
 name: mm-rec-agent-05b-rl-235b-dapo
 project_id: apple_spot
 clusters:
-- kube_v2_us_central_2a
+- gcp_4
+- gcp_5
 roles:
 - name: worker
   setup_command: bash scripts/setup_rl_bolt.sh
@@ -15,7 +16,7 @@ roles:
   scheduling_options:
     priority: 2
     instance_type:
-    - h200-gen1
+    - a3-megagpu-8g
   resources:
     instance_size: 8gpu
     instances: 8
