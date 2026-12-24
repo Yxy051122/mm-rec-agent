@@ -16,9 +16,25 @@ if ! command -v nvcc >/dev/null 2>&1 && [[ ! -x /usr/local/cuda/bin/nvcc ]]; the
   export VLLM_ATTENTION_BACKEND="${VLLM_ATTENTION_BACKEND:-TRITON_ATTN}"
 fi
 
-# Keep multi-node RDMA/EFA net plugin active, but disable config-based NCCL tuner if no config path is provided
+# Guard against GCP config_checker_shim crash (`guest_config_checker.cc -> 3`) when config file is absent in EFA container
+if [[ -z "${NCCL_SHIMNET_GUEST_CONFIG_CHECKER_CONFIG_FILE:-}" ]]; then
+  for cfg in /usr/local/gib/configs/guest_config_checker.json /var/lib/tcpxo/lib64/guest_config_checker.json /etc/nccl/guest_config_checker.json; do
+    if [[ -f "${cfg}" ]]; then
+      export NCCL_SHIMNET_GUEST_CONFIG_CHECKER_CONFIG_FILE="${cfg}"
+      break
+    fi
+  done
+  if [[ -z "${NCCL_SHIMNET_GUEST_CONFIG_CHECKER_CONFIG_FILE:-}" ]]; then
+    export NCCL_NET_PLUGIN="${NCCL_NET_PLUGIN:-none}"
+    export NCCL_IB_DISABLE="${NCCL_IB_DISABLE:-1}"
+    export NCCL_SOCKET_NTHREADS="${NCCL_SOCKET_NTHREADS:-4}"
+    export NCCL_NSOCKS_PERTHREAD="${NCCL_NSOCKS_PERTHREAD:-4}"
+  fi
+fi
 if [[ -z "${NCCL_TUNER_CONFIG_PATH:-}" ]]; then
   export NCCL_TUNER_PLUGIN="${NCCL_TUNER_PLUGIN:-none}"
+  export NCCL_PROFILER_PLUGIN="${NCCL_PROFILER_PLUGIN:-none}"
+  export NCCL_ENV_PLUGIN="${NCCL_ENV_PLUGIN:-none}"
 fi
 
 : "${DATA_TASK_ID:?DATA_TASK_ID is required}"

@@ -10,12 +10,9 @@ Supports 4-level ESCI relevance grades:
     Exact (E) = 3, Substitute (S) = 2, Complement (C) = 1, Irrelevant (I) = 0
 """
 
-from __future__ import annotations
-
 import json
 import math
 import re
-from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 ESCI_GAIN = {"E": 3.0, "S": 2.0, "C": 1.0, "I": 0.0}
@@ -25,16 +22,26 @@ THINK_TAG_RE = re.compile(r"<think>\s*(.*?)\s*</think>", re.DOTALL | re.IGNORECA
 TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL | re.IGNORECASE)
 
 
-@dataclass
 class RewardConfig:
-    alpha_ndcg: float = 0.70
-    beta_constraint: float = 0.20
-    gamma_tool_cost: float = 0.03
-    delta_format: float = 0.10
-    ndcg_k: int = 10
-    max_free_tool_calls: int = 2
-    max_tool_calls: int = 6
-    strict_top_k_constraints: int = 3
+    def __init__(
+        self,
+        alpha_ndcg: float = 0.70,
+        beta_constraint: float = 0.20,
+        gamma_tool_cost: float = 0.03,
+        delta_format: float = 0.10,
+        ndcg_k: int = 10,
+        max_free_tool_calls: int = 2,
+        max_tool_calls: int = 6,
+        strict_top_k_constraints: int = 3,
+    ) -> None:
+        self.alpha_ndcg = alpha_ndcg
+        self.beta_constraint = beta_constraint
+        self.gamma_tool_cost = gamma_tool_cost
+        self.delta_format = delta_format
+        self.ndcg_k = ndcg_k
+        self.max_free_tool_calls = max_free_tool_calls
+        self.max_tool_calls = max_tool_calls
+        self.strict_top_k_constraints = strict_top_k_constraints
 
 
 def parse_ranked_ids(solution_str: str) -> Tuple[Optional[List[str]], bool]:
