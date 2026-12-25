@@ -40,8 +40,14 @@ fi
 : "${DATA_TASK_ID:?DATA_TASK_ID is required}"
 python3 scripts/stage_bolt_data.py --task_id "${DATA_TASK_ID}" --src data_v1 --dst /mnt/data
 
-export MODEL_PATH="${MODEL_PATH:-Qwen/Qwen3-VL-235B-A22B-Instruct}"
-python3 scripts/prefetch_hf_model.py --model "${MODEL_PATH}"
+export HF_HOME="${HF_HOME:-/mnt/hf-cache}"
+export HUGGINGFACE_HUB_CACHE="${HUGGINGFACE_HUB_CACHE:-/mnt/hf-cache/hub}"
+export RAY_AUTH_MODE=disabled
+
+BASE_MODEL="${MODEL_PATH:-Qwen/Qwen3-VL-235B-A22B-Instruct}"
+LOCAL_MODEL_DIR="$(python3 scripts/prefetch_hf_model.py --model "${BASE_MODEL}" | tail -n 1)"
+export MODEL_PATH="${LOCAL_MODEL_DIR}"
+echo "[05b_rl_235b] Using node-local prefetched model: ${MODEL_PATH}"
 
 export TRAIN_PARQUET=/mnt/data/rl_train.parquet
 export VAL_PARQUET=/mnt/data/rl_test.parquet
@@ -49,9 +55,17 @@ export VAL_PARQUET=/mnt/data/rl_test.parquet
 bash scripts/launch_verl_on_batch.sh configs/rl/verl_dapo_qwen3_vl_235b_a22b.sh
 
 ARTIFACT_ROOT="${IRISCTL_SHARED_ARTIFACT_DIR:-${BOLT_ARTIFACT_DIR:-/mnt/artifacts}}"
-if [[ "${IRISCTL_ROLE_RANK:-0}" == "0" ]]; then
+IS_RANK0="$(python3 -c '
+import os
+try:
+    import apple_bolt.batch.api as batch
+    print("1" if int(batch.role_rank()) == 0 else "0")
+except Exception:
+    print("1" if os.environ.get("IRISCTL_ROLE_RANK", "0") == "0" else "0")
+')"
+if [[ "${IS_RANK0}" == "1" ]]; then
   mkdir -p "${ARTIFACT_ROOT}/rl_235b"
   cat > "${ARTIFACT_ROOT}/rl_235b/rl_235b_done.json" <<EOF
-{"status": "ok", "profile": "${PIPELINE_PROFILE:-full}", "model": "${MODEL_PATH}"}
+{"status": "ok", "profile": "${PIPELINE_PROFILE:-full}", "model": "${BASE_MODEL}", "local_model_dir": "${MODEL_PATH}"}
 EOF
 fi

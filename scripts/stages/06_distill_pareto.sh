@@ -30,6 +30,9 @@ fi
 PROFILE="${PIPELINE_PROFILE:-full}"
 : "${DATA_TASK_ID:?DATA_TASK_ID is required}"
 
+export HF_HOME="${HF_HOME:-/mnt/hf-cache}"
+export HUGGINGFACE_HUB_CACHE="${HUGGINGFACE_HUB_CACHE:-/mnt/hf-cache/hub}"
+
 mkdir -p /mnt/teacher
 python3 scripts/stage_bolt_data.py --task_id "${DATA_TASK_ID}" --src data_v1 --dst /mnt/data
 python3 scripts/prefetch_hf_model.py --model "${TEACHER_MODEL:-Qwen/Qwen3-VL-235B-A22B-Instruct}"
