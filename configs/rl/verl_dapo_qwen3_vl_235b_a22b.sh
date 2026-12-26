@@ -66,12 +66,16 @@ if [[ "${GPU_VRAM_MIB}" -lt 100000 ]]; then
   ROLLOUT_GPU_MEM=0.85
   ROLLOUT_ENFORCE_EAGER=True
   MAX_PROMPT_LEN=6144
+  ROLLOUT_MAX_MODEL_LEN=16384
+  ROLLOUT_MAX_NUM_SEQS=64
 else
   FSDP_PARAM_OFFLOAD=False
   FSDP_OPT_OFFLOAD=False
   ROLLOUT_GPU_MEM=0.70
   ROLLOUT_ENFORCE_EAGER=False
   MAX_PROMPT_LEN=8192
+  ROLLOUT_MAX_MODEL_LEN=16384
+  ROLLOUT_MAX_NUM_SEQS=128
 fi
 
 # Only enable wandb logger when WANDB_API_KEY is configured (prevents unattended crash)
@@ -140,6 +144,9 @@ python3 -m verl.trainer.main_ppo \
   actor_rollout_ref.rollout.temperature=1.0 \
   actor_rollout_ref.rollout.gpu_memory_utilization="${ROLLOUT_GPU_MEM}" \
   actor_rollout_ref.rollout.enforce_eager="${ROLLOUT_ENFORCE_EAGER}" \
+  actor_rollout_ref.rollout.max_model_len="${ROLLOUT_MAX_MODEL_LEN}" \
+  actor_rollout_ref.rollout.max_num_batched_tokens="${ROLLOUT_MAX_MODEL_LEN}" \
+  actor_rollout_ref.rollout.max_num_seqs="${ROLLOUT_MAX_NUM_SEQS}" \
   actor_rollout_ref.rollout.enable_chunked_prefill=True \
   actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=2 \
   reward.custom_reward_function.path="${REWARD_PATH}" \

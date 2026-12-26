@@ -136,6 +136,8 @@ python3 -m verl.trainer.main_ppo \
   actor_rollout_ref.rollout.n="${ROLLOUT_N}" \
   actor_rollout_ref.rollout.temperature=1.0 \
   actor_rollout_ref.rollout.gpu_memory_utilization="${ROLLOUT_GPU_MEM}" \
+  actor_rollout_ref.rollout.max_model_len=16384 \
+  actor_rollout_ref.rollout.max_num_batched_tokens=16384 \
   actor_rollout_ref.rollout.enable_chunked_prefill=True \
   actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=2 \
   reward.custom_reward_function.path="${REWARD_PATH}" \
