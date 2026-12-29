@@ -1,0 +1,10 @@
+model:
+  name_or_path: Qwen/Qwen3-VL-30B-A3B-Instruct
+  precision: bf16
+training:
+  epochs: 2
+  global_batch_size: 64
+  learning_rate: 1.0e-5
+  max_seq_len: 8192
+  mask_tool_observations: true      # Compute CE loss strictly on assistant turns
+  warmup_ratio: 0.05

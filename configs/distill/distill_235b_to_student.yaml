@@ -1,0 +1,22 @@
+# Stage 4 Serving Closure: Offline Flagship Teacher (235B-A22B DAPO) -> Online Student (30B-A3B / 8B)
+teacher:
+  model_path: checkpoints/qwen3_vl_235b_a22b_dapo
+  min_ndcg_filter: 0.88
+  sample_queries: 25000
+
+students:
+  - name: qwen3_vl_30b_a3b_distilled
+    base_model: Qwen/Qwen3-VL-30B-A3B-Instruct
+    quantization_targets: [bf16, fp8]
+    learning_rate: 8.0e-6
+    epochs: 2
+  - name: qwen3_vl_8b_distilled
+    base_model: Qwen/Qwen3-VL-8B-Instruct
+    quantization_targets: [bf16, fp8, awq]
+    learning_rate: 1.5e-5
+    epochs: 3
+
+distill_loss:
+  ce_trajectory_weight: 0.70        # Next-token CE on verified <think>/<tool_call>/<rank> teacher traces
+  listnet_kl_weight: 0.30           # List-wise ranking distribution distillation (Plackett-Luce / ListNet)
+  temperature: 1.5
